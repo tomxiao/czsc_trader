@@ -352,24 +352,18 @@ JSON 输出的 `artifacts` 给出内容寻址文件路径，报告内图表链�
 
 ### 账户损益与路径诊断
 
-`diagnose_accounts(repository, request) -> AccountDiagnosisResult`要求强类型`AccountDiagnosisRequest`，引用正式证据及精确评价身份。
-本接口仅处理存量`account_evaluation` schema 7/8，不接受新V5结果；不构成旧研究计算入口。
-`AccountRunRef(evidence, identity)`精确选择保存的评价；该历史诊断是显式的深入检查，会核验保存账本。
-`alternative`可指定同批次另一历史账户；市场、资金、费用及执行上下文不一致时返回不可比。
-V5账户事实通过显式投影供SE分析，不自动转换为历史诊断格式。
+`diagnose_accounts(repository, request) -> AccountDiagnosisResult` 读取已发布的账户证据。调用者用 `AccountRunRef(evidence, identity)` 指定证据及其中的精确评价身份，用 `EvaluationWindow` 指定证据覆盖内的交易日期范围。窗口继承此前的资金和持仓。仅诊断一个账户时传入 `alternative=None`；比较时传入同批次另一账户的引用。
 
-窗口是原连续账户的切片，继承此前资金和持仓，不重置本金。首版支持单标的、只做多、全仓/现金、单周期一次买入和至多一次卖出的账本；加减仓、多次成交、日内往返等不支持，不降级为简化收益计算。
+| 账户证据 | 诊断协议 | 适用范围 |
+| --- | --- | --- |
+| `equity_research` schema 4/5 | `equity-continuous-account-v1` | 核对评价身份、输入和账户依赖，读取候选账户的后复权模拟账本。按每个观测点的成交顺序先进先出分解损益，支持加减仓及同一观测点平仓后再开仓。 |
+| 存量 `account_evaluation` schema 7/8 | `single-long-full-position-v1` | 核验保存的账本，支持单标的、只做多、全仓或现金、单周期一次买入及至多一次卖出。 |
 
-在原账户一致的价格及数量单位下，每日互斥分解为：
+V5 策略的研究账户使用权益证据入口。`candidate_definition.contract_version` 标识策略契约；权益证据的 `schema_version` 区分是否随附买持基准（4 随附，5 仅含候选账户）。双账户诊断核对标的、行情、执行、资金、费用、窗口及基准等可比条件。
 
-| 分项 | 金额 |
-| --- | --- |
-| 入场日 | 买入数量 ×（当日估值价 − 买价） |
-| 其他持有日 | 持仓数量 ×（当日估值价 − 前一估值价） |
-| 退出日 | 卖出数量 ×（卖价 − 前一估值价） |
-| 费用 | 当日实际成交费用的负值 |
+`pnl_breakdown` 按交易日和年度列出入场、持有、退出及费用四项损益。在权益诊断中，入场项计入本观测点新买入且仍持有的份额从买价到估值价的变化；持有项按前一估值价计算留存份额的变化；退出项按售出份额的成本基准计算至卖价的变化。费用单列为负数。历史全仓协议按入场日、其他持有日及退出日拆分。
 
-分项合计核对实际权益变化，费用不重复扣除。返回逐日、逐年明细及完整切片残差；年度贡献使用本账户该诊断年度期初权益，单位为比例。部分年度标识是诊断窗口边界说明，不改变原研究年度目标。跨年周期不把全部利润记入入场年。SE协议固定为`single-long-full-position-v1`，精度固定，调用方不能放宽容差。
+`reconciliation` 给出窗口期初和期末权益、实际权益变化、分项合计及残差。年度贡献以该账户在诊断年度切片的期初权益为分母，跨年持仓按实际交易日归属，在窗口或账户覆盖受限时标明部分年度。
 
 返回状态为`COMPUTED`、`INCOMPARABLE`、`UNSUPPORTED`、`INVALID_EVIDENCE`，失败保留原因。结果包含原证据、评价身份、决策/订单/成交/周期标识。两账户返回共同或仅一方入场周期及逐日资金路径差异，不把差额解释为独立因果贡献，也不据此计算取消交易的反事实。
 
@@ -390,7 +384,7 @@ V5账户事实通过显式投影供SE分析，不自动转换为历史诊断格�
 ### 账户与材料证据
 
 `EvaluationEvidenceWrite(experiment, name, prepared, result)` 接受当前会话持有的准备句柄和结果。
-`publish_evidence(..., execution=execution)`保存现成字节及其依赖，生成`equity_research` schema 4引用；
+`publish_evidence(..., execution=execution)`保存现成字节及其依赖，生成与评价结果格式一致的 `equity_research` 引用；
 `publish_evidence_many(..., execution=execution)`按输入顺序返回逐项`PublicationOutcome`，共享依赖每批处理一次。
 旧`account_evaluation` schema 7/8不再支持新计算、发布或发布检查点恢复，历史原件不改写。
 
@@ -690,7 +684,7 @@ if checked.status is not ValidationStatus.PASS:
 公开目录 `research/<批次>/deliveries/<阶段>/<修订>/` 保存对应的 `report.md` 和 `receipt.json`。
 发布与校验核对两处报告及回执的字节一致性；完整包只包含已选定材料。
 新`MANDATE`和`ASSESSMENT`的`DeliveryDefinition`、`DeliveryReceipt`与`delivery.json`使用schema 12；旧schema 8、11仅只读认证，不允许新写。`COMPONENTS`、`CANDIDATES`保持schema 8，`INSPECTION`保持schema 9且`predecessors=()`，`PROTOTYPES`保持schema 10；构造时省略版本按阶段选取当前版本，序列化记录必须保存明确整数版本。
-旧阶段五schema 8回执在概览中标记为不支持，仍显示该最高修订的位置；显式交付校验拒绝，不解释为新版通过，不自动迁移历史原件。新账户评价证据统一使用equity_research schema 4；历史account_evaluation的8/7及7/6只读，`StrategyVersion`继续使用schema 5。
+旧阶段五schema 8回执在概览中标记为不支持，仍显示该最高修订的位置；显式交付校验拒绝，不解释为新版通过，不自动迁移历史原件。新账户评价证据使用 `equity_research` schema 4/5；历史account_evaluation的8/7及7/6只读，`StrategyVersion`继续使用schema 5。
 修订号在“批次＋阶段”内唯一，同内容重复发布复用，冲突拒绝覆盖，失败不留下可见的半成品修订。
 前驱为同批次的 `DeliveryReference`；同阶段前驱只能是更早修订。
 
@@ -1204,8 +1198,7 @@ with ResearchExecutionSession(context, experiment=experiment,
 账户证据接受 `equity-research/v4` 或 `equity-research/v5` 及对应 schema 的 `EvidenceRef`。
 请求绑定TDR/SRT/EC/SE实际计算实现身份和运行环境；默认指标汇总消费序列化观察值，不装载策略，
 不再次推导成交和会计事件。SE既有显式审计能力保留，未被调用时不声称审计通过。
-`register_candidate/load_candidate`、`assemble_delivery/validate_delivery`及 `diagnose_accounts`
-候选、原型、评估和损益事实按已发布证据的 schema 读取，交付复核使用不可变引用。
+候选登记与读取（`register_candidate/load_candidate`）、交付组装与校验（`assemble_delivery/validate_delivery`）及账户诊断（`diagnose_accounts`）均按已发布证据的 schema 读取事实，交付复核使用不可变引用。
 权益参数计划schema4与既有A股日期模型参数计划各按自身合同处理，不自动互转。
 
 原V1/V2/V3研究计算、读取、认证与转换分支已退役，旧原件不改写、不改签。
