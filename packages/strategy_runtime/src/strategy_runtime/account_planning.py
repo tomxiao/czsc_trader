@@ -162,13 +162,15 @@ class AccountDecisionEngine:
                 state.account, state.cycle.values if state.cycle else None)
             return AccountDecisionProposal(proposal, replay_point, state.event_cursor, True)
         from .equity_source_runtime import active_invocation
-        scope = (nullcontext() if active_invocation(self.candidate) is not None
-                 else self.candidate.bind_replay(performance=self._performance))
+        active = active_invocation(self.candidate)
+        bound = self.candidate.bind_replay(performance=self._performance) if active is None else active
+        scope = bound if active is None else nullcontext()
         data_cutoff = point.decision_at if self._data_cutoff is None else min(point.decision_at, self._data_cutoff)
         data = StepData(definition.step_data_inputs, as_of=data_cutoff,
                         observed_through=point.observed_through, load=self._step_data_load,
                         source_root=self.candidate.source_root,
-                        equity_latency_seconds=spec.data_latency_seconds)
+                        equity_latency_seconds=spec.data_latency_seconds,
+                        feature_cache=bound.step_market_features)
         try:
             with scope:
                 context = AccountStepContext(point, portfolio, account, position, definition.parameters,

@@ -20,6 +20,15 @@ from strategy_runtime import (AccountPolicy, CashAvailabilityPolicy, CnEquitySpe
                               ResearchExecutionSpec, StepDataInput, StepDataWindow, StrategyComputation,
                               StrategyStateSchema, equity_source_hash)
 from strategy_runtime.step_data import StepData
+from strategy_runtime.market_features import _MarketWindowCache
+
+
+_feature_calls = []
+
+
+def _scaled_count(windows, scale):
+    _feature_calls.append(scale)
+    return len(windows[0]) * scale
 
 
 def test_step_reads_use_isolated_research_and_account_spaces(tmp_path, monkeypatch):
@@ -138,6 +147,32 @@ def test_step_reads_use_isolated_research_and_account_spaces(tmp_path, monkeypat
         return receipt
 
     assert delayed(offline) == delayed(ordinary)
+
+    def feature_at(observed, as_of, scale, cache):
+        reader = StepData(declarations, as_of=as_of, observed_through=observed,
+                          load=offline, feature_cache=cache)
+        window = StepDataWindow(industry.name, day, day)
+        value = reader.feature(_scaled_count, (window,), parameters=(scale,))
+        latest = reader.last(window)
+        assert latest == reader.fetch(window).tail(1).to_dict('records')[0]
+        latest['Close'] = 2.
+        assert reader.last(window)['Close'] == 1.
+        receipt, = reader.receipts()
+        reader.close()
+        return value, receipt
+
+    _feature_calls.clear()
+    cache = _MarketWindowCache()
+    later = first_bar_end + timedelta(minutes=30)
+    first_value, first_receipt = feature_at(first_bar_end, first_bar_end, 2, cache)
+    repeat_value, repeat_receipt = feature_at(first_bar_end, first_bar_end + timedelta(seconds=1), 2, cache)
+    later_value, later_receipt = feature_at(later, later, 2, cache)
+    changed_parameter, _ = feature_at(later, later, 3, cache)
+    assert (first_value, repeat_value, later_value, changed_parameter) == (2, 2, 4, 6)
+    assert _feature_calls == [2, 2, 3]
+    assert first_receipt.visible_slice_sha256 == repeat_receipt.visible_slice_sha256
+    assert first_receipt.as_of != repeat_receipt.as_of
+    assert later_receipt.visible_slice_sha256 != first_receipt.visible_slice_sha256
     online = run(EquityRuntimeAdviceClient._step_loader(client, 'account', candidate, None, None))
     replayed = run(EquityRuntimeAdviceClient._step_loader(client, 'account', candidate,
         tuple(row.to_dict() for row in online), None))

@@ -1,10 +1,12 @@
 """DFLS reads granted to one strategy invocation."""
 
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import re
+from types import FunctionType
 from zoneinfo import ZoneInfo
 from uuid import UUID
 
@@ -17,6 +19,7 @@ from dataflows.contract import EvidenceParameters
 from dataflows.prepared_bar_slices import PreparedBarSlice
 
 from .dataset_observations import FrozenDataAsset, ObservationAvailability
+from .market_features import _MarketWindowCache, _parameter_key
 
 
 STEP_DATA_CONTRACT = 5
@@ -165,7 +168,7 @@ class StepData:
     """A read-only capability that expires when the current step returns."""
 
     def __init__(self, inputs, *, as_of, observed_through, load: Callable | None, source_root=None,
-                 equity_latency_seconds=0):
+                 equity_latency_seconds=0, feature_cache: _MarketWindowCache | None = None):
         if any(type(value) is not datetime or value.utcoffset() is None for value in (as_of, observed_through)):
             raise ValueError('strategy data scope requires aware decision and observation times')
         if observed_through > as_of:
@@ -179,66 +182,121 @@ class StepData:
         self._source_root = source_root
         self._equity_latency_seconds = equity_latency_seconds
         self._equity_availability_cutoff = None
+        self._feature_cache = feature_cache
         self._cache = {}
         self._reads = []
         self._failed = False
 
     def fetch(self, window: StepDataWindow):
-        if self._cache is None:
-            raise RuntimeError('strategy data scope has expired')
         try:
-            if type(window) is not StepDataWindow or window.name not in self._inputs:
-                raise ValueError('strategy must request a declared input')
-            item = self._inputs[window.name]
-            zone = ZoneInfo(item.availability.timezone)
-            latest = self._observed_through.astimezone(zone).date()
-            if (window.end > latest
-                    or window.start <= latest - timedelta(days=item.max_calendar_days)):
-                raise ValueError('strategy data window exceeds the observation boundary or maximum lookback')
-            if window not in self._cache:
-                request = item.request(window, source_root=self._source_root, observed_through=self._observed_through)
-                reference, result = self._load(window, request)
-                if type(reference) is not PreparedDataRef:
-                    raise TypeError('strategy read requires a prepared DFLS reference')
-                if type(result) is PreparedBarSlice:
-                    if item.dataset is not Dataset.EQUITY_BARS:
-                        raise ValueError('prepared equity slice differs from the declared input')
-                    visible = self._bar_visible(result, item, zone)
-                    prepared_digest = result.content_sha256
-                else:
-                    if not result.ready:
-                        raise ValueError(f'STRATEGY_DATA_UNAVAILABLE {window.name}: {result.error}')
-                    if item.dataset in _HFQ_PRODUCTS and result.identity.metadata.get('adjustment') != 'hfq':
-                        raise ValueError('strategy quotation requires HFQ')
-                    if item.asset is not None and (
-                            result.identity.metadata.get('source_sha256') != item.asset.sha256
-                            or result.identity.metadata.get('source_path') != item.asset.relative_path):
-                        raise ValueError('strategy feature evidence differs from the frozen asset')
-                    temporal = result.identity.temporal_contract
-                    visible = self._visible(result.dataframe, temporal.source_time_field,
-                                            temporal.availability_time_field, item, zone)
-                    prepared_digest = result.identity.content_sha256
-                if visible.empty:
-                    raise ValueError('STRATEGY_DATA_UNAVAILABLE: no visible rows')
-                if type(result) is PreparedBarSlice and visible is result.dataframe:
-                    visible_digest, first, last = prepared_digest, result.first, result.last
-                else:
-                    visible_digest = canonical_frame_sha256(visible)
-                    first, last = visible.Date.iloc[0].isoformat(), visible.Date.iloc[-1].isoformat()
-                self._reads.append(StepDataRead(window, reference, prepared_digest,
-                    visible_digest, self._as_of.isoformat(), self._observed_through.isoformat(),
-                    first, last, len(visible)))
-                self._cache[window] = visible
-            return self._cache[window].copy(deep=True)
+            frame, _ = self._read(window)
+            if type(frame) is PreparedBarSlice:
+                frame = frame.dataframe
+            return frame.copy(deep=True)
         except Exception:
             self._failed = True
             raise
 
+    def last(self, window: StepDataWindow) -> dict:
+        """Read the latest visible record, with a receipt for the requested window."""
+        try:
+            frame, _ = self._read(window)
+            return self._records(frame, 1)[0]
+        except Exception:
+            self._failed = True
+            raise
+
+    @staticmethod
+    def _records(frame, rows):
+        if type(frame) is PreparedBarSlice:
+            return frame.records(rows)
+        visible = frame if rows is None else frame.iloc[-rows:]
+        return tuple(deepcopy(visible.to_dict('records')))
+
+    def feature(self, calculation: FunctionType, windows: tuple[StepDataWindow, ...], *,
+                rows: int | None = None, parameters: tuple = ()):
+        """Reuse a deterministic market calculation over verified DFLS windows.
+
+        The function receives detached records and immutable arguments only.
+        Each call issues the same reads and receipts as fetching those windows.
+        """
+        try:
+            if (type(calculation) is not FunctionType or calculation.__closure__ is not None
+                    or calculation.__qualname__ != calculation.__name__):
+                raise TypeError('step market feature requires a top-level function')
+            if type(windows) is not tuple or not windows or type(parameters) is not tuple:
+                raise TypeError('step market feature requires window and parameter tuples')
+            if rows is not None and (type(rows) is not int or rows < 1):
+                raise ValueError('step market feature row count must be positive')
+            arguments = _parameter_key(parameters)
+            selected = tuple(self._read(window) for window in windows)
+            if rows is not None and any(len(frame) < rows for frame, _ in selected):
+                raise ValueError('step market feature has insufficient visible rows')
+            key = (calculation, tuple((receipt.prepared, receipt.visible_slice_sha256)
+                                      for _, receipt in selected), rows, arguments)
+            def calculate():
+                records = tuple(self._records(frame, rows) for frame, _ in selected)
+                return calculation(records, *parameters)
+
+            if self._feature_cache is None:
+                self._feature_cache = _MarketWindowCache()
+            return self._feature_cache.get(key, calculate, 256)
+        except Exception:
+            self._failed = True
+            raise
+
+    def _read(self, window: StepDataWindow):
+        if self._cache is None:
+            raise RuntimeError('strategy data scope has expired')
+        if type(window) is not StepDataWindow or window.name not in self._inputs:
+            raise ValueError('strategy must request a declared input')
+        item = self._inputs[window.name]
+        zone = ZoneInfo(item.availability.timezone)
+        latest = self._observed_through.astimezone(zone).date()
+        if (window.end > latest
+                or window.start <= latest - timedelta(days=item.max_calendar_days)):
+            raise ValueError('strategy data window exceeds the observation boundary or maximum lookback')
+        if window not in self._cache:
+            request = item.request(window, source_root=self._source_root, observed_through=self._observed_through)
+            reference, result = self._load(window, request)
+            if type(reference) is not PreparedDataRef:
+                raise TypeError('strategy read requires a prepared DFLS reference')
+            if type(result) is PreparedBarSlice:
+                if item.dataset is not Dataset.EQUITY_BARS:
+                    raise ValueError('prepared equity slice differs from the declared input')
+                visible = self._bar_visible(result, item, zone)
+                prepared_digest = result.content_sha256
+            else:
+                if not result.ready:
+                    raise ValueError(f'STRATEGY_DATA_UNAVAILABLE {window.name}: {result.error}')
+                if item.dataset in _HFQ_PRODUCTS and result.identity.metadata.get('adjustment') != 'hfq':
+                    raise ValueError('strategy quotation requires HFQ')
+                if item.asset is not None and (
+                        result.identity.metadata.get('source_sha256') != item.asset.sha256
+                        or result.identity.metadata.get('source_path') != item.asset.relative_path):
+                    raise ValueError('strategy feature evidence differs from the frozen asset')
+                temporal = result.identity.temporal_contract
+                visible = self._visible(result.dataframe, temporal.source_time_field,
+                                        temporal.availability_time_field, item, zone)
+                prepared_digest = result.identity.content_sha256
+            if not len(visible):
+                raise ValueError('STRATEGY_DATA_UNAVAILABLE: no visible rows')
+            if type(visible) is PreparedBarSlice:
+                visible_digest, first, last = prepared_digest, result.first, result.last
+            else:
+                visible_digest = canonical_frame_sha256(visible)
+                first, last = visible.Date.iloc[0].isoformat(), visible.Date.iloc[-1].isoformat()
+            receipt = StepDataRead(window, reference, prepared_digest,
+                visible_digest, self._as_of.isoformat(), self._observed_through.isoformat(),
+                first, last, len(visible))
+            self._reads.append(receipt)
+            self._cache[window] = visible, receipt
+        return self._cache[window]
+
     def _bar_visible(self, result, item, zone):
-        frame = result.dataframe
         if (item.availability.available_time != '00:00' or item.availability.day_offset != 0
                 or zone.key not in ('America/New_York', 'Asia/Shanghai')):
-            return self._visible(frame, 'Date', 'AvailableDate', item, zone)
+            return self._visible(result.dataframe, 'Date', 'AvailableDate', item, zone)
         # For these exchange clocks the same-day midnight floor is always
         # earlier than the completed source bar. DFLS already checked the dtypes.
         if self._equity_availability_cutoff is None:
@@ -246,7 +304,8 @@ class StepData:
                 seconds=self._equity_latency_seconds)
         cutoff = self._equity_availability_cutoff
         if result.source_end <= self._observed_through and result.available_end <= cutoff:
-            return frame
+            return result
+        frame = result.dataframe
         visible = (frame['Date'].array <= self._observed_through) & (frame['AvailableDate'].array <= cutoff)
         return frame.loc[visible].reset_index(drop=True)
 
@@ -274,6 +333,7 @@ class StepData:
     def close(self):
         self._load = None
         self._cache = None
+        self._feature_cache = None
 
     def receipts(self):
         if self._failed:

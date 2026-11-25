@@ -7,6 +7,8 @@ import sys
 import types
 from uuid import uuid4
 
+from .market_features import _MarketWindowCache
+
 
 _active = ContextVar('equity_source_invocation', default=None)
 
@@ -25,6 +27,7 @@ class BoundEquityInvocation:
         self.execution_explainer = None
         self.execution_only = execution_only
         self.market_functions = {}
+        self.step_market_features = _MarketWindowCache()
         self.checks = 0
         self.bytes_read = 0
         self.loads = 0
@@ -125,6 +128,7 @@ class BoundEquityInvocation:
         self.function = None
         self.execution_explainer = None
         self.market_functions.clear()
+        self.step_market_features.entries.clear()
         if self.finder is not None:
             sys.meta_path.remove(self.finder)
             self.finder = None
