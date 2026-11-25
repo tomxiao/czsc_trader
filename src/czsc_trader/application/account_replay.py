@@ -15,9 +15,9 @@ from execution_channels.daily_execution import INTERVAL_TARGET_TRIGGER, TARGET_T
 from execution_channels.execution_intervals import execution_intervals
 from execution_channels.instruments import TimeInterval as ChannelInterval
 from execution_channels.historical.input_facts import normalize_constraint_times
-from execution_channels.state import AccountStrategyState as ChannelStrategyState, StateRecord as ChannelStateRecord
-from .ec_boundary import (execution_instrument, execution_plan, strategy_budget, strategy_events,
-                          strategy_feedback, strategy_portfolio, strategy_snapshot)
+from .ec_boundary import (execution_instrument, execution_plan, execution_state, execution_state_record,
+                          strategy_budget, strategy_events, strategy_feedback, strategy_portfolio,
+                          strategy_snapshot, strategy_state)
 
 
 def run_replay(prepared, candidate, executor, *, constraints, start, end, fee_rate, initial_state=None, owner=None,
@@ -54,7 +54,7 @@ def run_replay(prepared, candidate, executor, *, constraints, start, end, fee_ra
         raise ValueError('account window must cover its complete execution calendar')
     channel = HistoricalReplayChannel.from_executor(executor, account_id=owner,
         instrument=execution_instrument(candidate.instrument), bars=data.rows, constraints=constraint_rows,
-        initial_state=ChannelStrategyState.from_dict(state.to_dict()))
+        initial_state=execution_state(state))
     if performance_budget is not None and type(performance_budget) is not StrategyPerformanceBudget:
         raise TypeError('replay performance requires StrategyPerformanceBudget')
     performance = None if performance_budget is None else _StrategyPerformanceProbe(performance_budget, len(ticks))
@@ -94,7 +94,7 @@ def run_replay(prepared, candidate, executor, *, constraints, start, end, fee_ra
                 # state for the next decision. Moving the clock and taking a
                 # snapshot can settle cash but leave that strategy state intact.
                 if snapshot.strategy is not projected_channel_state:
-                    state = AccountStrategyState.from_dict(snapshot.strategy.to_dict())
+                    state = strategy_state(snapshot.strategy)
                 account = strategy_snapshot(snapshot.account, candidate.instrument)
                 result = engine.propose(interval, strategy_portfolio(snapshot.portfolio), account, state,
                     strategy_feedback(snapshot.position), owner=owner, fee_rate=fee_rate,
@@ -105,7 +105,7 @@ def run_replay(prepared, candidate, executor, *, constraints, start, end, fee_ra
                     previous_window = cycle.previous_window
                     previous_execution = channel.previous_execution(owner, at=decision_at,
                         previous_end=None if previous_window is None else previous_window.end)
-                plan = execution_plan(result, account, definition.execution_spec, owner=owner,
+                plan = execution_plan(result, snapshot.account, definition.execution_spec, owner=owner,
                     implementation=implementation, fee_rate=fee_rate,
                     sell_remainder_policy=constraint['SellRemainderPolicy'],
                     reference_price=observation[1],
@@ -113,8 +113,8 @@ def run_replay(prepared, candidate, executor, *, constraints, start, end, fee_ra
                     locked_quantity=snapshot.locked_quantity,
                     previous_daily_execution=previous_execution, execution_interval=cycle)
                 proposal = HistoricalDecision(plan, snapshot.strategy.revision,
-                    ChannelStateRecord.from_dict(result.proposal.account.to_dict()),
-                    None if result.proposal.cycle_values is None else ChannelStateRecord.from_dict(result.proposal.cycle_values.to_dict()),
+                    execution_state_record(result.proposal.account),
+                    None if result.proposal.cycle_values is None else execution_state_record(result.proposal.cycle_values),
                     result.next_event_cursor, binding)
                 adopted = channel.adopt(owner, proposal)
                 if adopted is not AdoptionStatus.ADOPTED:
@@ -124,14 +124,14 @@ def run_replay(prepared, candidate, executor, *, constraints, start, end, fee_ra
                                        'reads': [read.to_dict() for read in result.data_reads]})
                 channel.advance(b)
                 projected_channel_state = channel.state
-                state = AccountStrategyState.from_dict(projected_channel_state.to_dict())
+                state = strategy_state(projected_channel_state)
                 decisions += not result.suppressed
             except StrategyPerformanceExceeded:
                 raise
             except Exception as exc:
                 # An accepted decision or preceding confirmed fill cannot be
                 # erased merely because a later execution operation failed.
-                committed = AccountStrategyState.from_dict(channel.state.to_dict()) if channel.state.revision > prior.revision else prior
+                committed = strategy_state(channel.state) if channel.state.revision > prior.revision else prior
                 raise ReplayFailure(committed, a, exc) from exc
         profile = None if performance is None else performance.finish()
         account_result = channel.finish()

@@ -25,6 +25,9 @@ def canonical_sha256(value: Any) -> str:
 
 
 def _freeze_json(value: Any, field_name: str) -> Any:
+    kind = type(value)
+    if value is None or kind in (str, bool, int) or (kind is float and math.isfinite(value)):
+        return value
     if isinstance(value, Mapping):
         return MappingProxyType(
             {
@@ -42,6 +45,8 @@ def _freeze_json(value: Any, field_name: str) -> Any:
 
 
 def _thaw_json(value: Any) -> Any:
+    if value is None or type(value) in (str, bool, int, float):
+        return value
     if isinstance(value, Mapping):
         return {key: _thaw_json(item) for key, item in value.items()}
     if isinstance(value, tuple):

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from collections.abc import Callable
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 import re
 from types import MappingProxyType
@@ -431,9 +432,8 @@ class DataRequest:
                     or dataset.value != self.parameters.query.product.value
                     or self.frequency != self.parameters.query.frequency.value):
                 raise ValueError("equity request identity differs from its typed parameters")
-            expected_start = pd.Timestamp(self.parameters.query.start, tz=self.parameters.instrument.timezone).tz_convert("UTC")
-            expected_end = (pd.Timestamp(self.parameters.query.end, tz=self.parameters.instrument.timezone)
-                            + pd.DateOffset(days=1) - pd.Timedelta(microseconds=1)).tz_convert("UTC")
+            query = self.parameters.query
+            expected_start, expected_end = _equity_request_bounds(self.parameters.instrument.timezone, query.start, query.end)
             if start != expected_start or end != expected_end or self.required_cutoff is not None or self.coverage is not None:
                 raise ValueError("equity request range must match its typed query exactly")
         if isinstance(self.parameters, FinancialDisclosureParameters):
@@ -452,14 +452,20 @@ class DataRequest:
         object.__setattr__(self, "symbol", symbol)
 
 
+@lru_cache(maxsize=4096)
+def _equity_request_bounds(zone, first, last):
+    start = pd.Timestamp(first, tz=zone).tz_convert("UTC")
+    end = (pd.Timestamp(last, tz=zone) + pd.DateOffset(days=1)
+           - pd.Timedelta(microseconds=1)).tz_convert("UTC")
+    return start, end
+
+
 class EquityDataRequest(DataRequest):
     """Equity request projected onto the shared DFLS publication protocol."""
 
     def __init__(self, instrument: InstrumentId, source: SourceRef, query: EquityQuery):
         parameters = EquityParameters(instrument, source, query)
-        start = pd.Timestamp(query.start, tz=instrument.timezone).tz_convert("UTC")
-        end = (pd.Timestamp(query.end, tz=instrument.timezone) + pd.DateOffset(days=1)
-               - pd.Timedelta(microseconds=1)).tz_convert("UTC")
+        start, end = _equity_request_bounds(instrument.timezone, query.start, query.end)
         super().__init__(dataset=Dataset(query.product.value), symbol=instrument.symbol,
                          start=start.isoformat(), end=end.isoformat(), required_cutoff=None,
                          frequency=query.frequency.value, parameters=parameters)

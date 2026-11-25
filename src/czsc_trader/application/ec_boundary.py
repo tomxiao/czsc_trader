@@ -1,11 +1,13 @@
 """Explicit research application projections; no execution arithmetic."""
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
 
 from dataflows import TimeInterval, InstrumentId as DataInstrumentId
 from strategy_runtime import (EquityPortfolio, EquityClosedCycle, EquityClosedCycleFeedback,
                               PositionFeedback, PositionCycle, AccountSnapshot)
-from strategy_runtime.account_strategy import RecognizedAccountEvent, RecognizedEventKind
+from strategy_runtime.account_strategy import AccountStrategyState, RecognizedAccountEvent, RecognizedEventKind
+from strategy_runtime.equity_replay import CycleState, StateRecord
 from strategy_runtime.account_planning import AccountDecisionProposal
 from strategy_runtime.replay_contracts import CycleBudget
 from strategy_runtime.entry_cycle import EntryCyclePhase
@@ -13,6 +15,7 @@ from strategy_runtime.equity import ResearchExecutionSpec as StrategyExecutionSp
 from strategy_runtime.models import ExecutionPolicy as StrategyExecutionPolicy
 from execution_channels.serialization import from_record, to_record
 from execution_channels import contracts as ec
+from execution_channels import state as ec_state
 from execution_channels.instruments import InstrumentId
 from execution_channels.policy import ResearchExecutionSpec, ExecutionPolicy
 from execution_channels.planning import plan_account_decision
@@ -127,24 +130,57 @@ def strategy_events(values):
         value.cash_delta, value.receivable_delta, value.reason) for value in values)
 
 
+def _state_time(value):
+    # Retain the fixed offset used by the persisted state projection.
+    return value if value.tzinfo is timezone.utc else datetime.fromisoformat(value.isoformat())
+
+
+def _state_values(record):
+    return tuple((key, _state_time(value) if type(value) is datetime else value)
+                 for key, value in record.values)
+
+
+def execution_state(state):
+    if type(state) is not AccountStrategyState:
+        raise TypeError('execution projection requires a typed strategy state')
+    cycle = state.cycle
+    values = (None if cycle is None else ec_state.CycleState(cycle.cycle_id, _state_time(cycle.entry_at),
+             execution_state_record(cycle.values)))
+    return ec_state.AccountStrategyState(state.revision, execution_state_record(state.account),
+                                        values, state.binding, state.event_cursor)
+
+
+def execution_state_record(record):
+    if type(record) is not StateRecord:
+        raise TypeError('execution projection requires a typed strategy record')
+    return ec_state.StateRecord(_state_values(record))
+
+
+def strategy_state(state):
+    if type(state) is not ec_state.AccountStrategyState:
+        raise TypeError('strategy projection requires a typed execution state')
+    cycle = state.cycle
+    values = (None if cycle is None else CycleState(cycle.cycle_id, _state_time(cycle.entry_at),
+              StateRecord(_state_values(cycle.values))))
+    return AccountStrategyState(state.revision, StateRecord(_state_values(state.account)),
+                                values, state.binding, state.event_cursor)
+
+
 def execution_plan(result, snapshot, specification, *, owner, implementation, fee_rate, sell_remainder_policy, reference_price, execution_policy, cycle_budget=None, locked_quantity=None, previous_daily_execution=None, execution_interval=None):
-    if type(result) is not AccountDecisionProposal or type(snapshot) is not AccountSnapshot:
-        raise TypeError('execution projection requires a typed strategy proposal and account snapshot')
+    if type(result) is not AccountDecisionProposal or type(snapshot) is not ec.AccountSnapshot:
+        raise TypeError('execution projection requires a typed strategy proposal and execution snapshot')
     if cycle_budget is not None and type(cycle_budget) not in (ec.CycleBudget, CycleBudget):
         raise TypeError('execution projection requires a typed cycle budget')
     decision, point = result.proposal.decision, result.point
     intent = TradeIntent(decision.target, DecisionExplanation(decision.explanation.to_dict()))
     execution_point = ec.ReplayPoint(point.observed_through, point.decision_at,
         point.execution_start, point.execution_end, point.session_id, ec.ExecutionPrecision(point.precision.value))
-    account = ec.AccountSnapshot(execution_instrument(snapshot.instrument), snapshot.currency,
-        snapshot.as_of, snapshot.revision, snapshot.cash, snapshot.available_cash,
-        snapshot.receivable, snapshot.quantity, snapshot.sellable_quantity)
     # Historical snapshots already carry the EC-owned immutable budget.
     if cycle_budget is not None and type(cycle_budget) is not ec.CycleBudget:
         cycle_budget = ec.CycleBudget(cycle_budget.cycle_id, cycle_budget.target_quantity,
             cycle_budget.allocation_fraction, cycle_budget.cash_budget,
             cycle_budget.buy_cost_including_fees, ec.EntryCyclePhase(cycle_budget.phase.value))
-    return plan_account_decision(intent, execution_point, account, reference_price,
+    return plan_account_decision(intent, execution_point, snapshot, reference_price,
         execution_spec(specification), owner=owner, implementation=implementation,
         fee_rate=fee_rate, sell_remainder_policy=ec.SellRemainderPolicy(sell_remainder_policy),
         execution_policy=_execution_policy(_IdentityKey(execution_policy)),

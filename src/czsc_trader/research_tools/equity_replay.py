@@ -36,7 +36,11 @@ if TYPE_CHECKING:
 
 
 def _bytes(value):
-    return json.dumps(_json_value(value), sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return _json_bytes(_json_value(value))
+
+
+def _json_bytes(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
 def _read(content):
@@ -56,7 +60,7 @@ def primary_input_digest(value):
     primary = {"schema": value["schema"],
         "products": {key: value["products"][key] for key in ("bars", "sessions", "trading_facts", "constraints")},
         "data": {key: value["data"][key] for key in ("bars", "sessions", "trading_facts", "constraints")}}
-    return sha256(_bytes(primary)).hexdigest()
+    return sha256(_json_bytes(primary)).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +74,7 @@ class EquityInputSnapshot:
         if type(self.artifact) is not EquityArtifact or self.artifact.kind != "equity_input":
             raise TypeError("input snapshot requires an immutable input artifact")
         value = _read(self.artifact.content)
-        object.__setattr__(self, "data_content", _bytes(value["data"]))
+        object.__setattr__(self, "data_content", _json_bytes(value["data"]))
         object.__setattr__(self, "expected_identities", tuple(sorted(
             (name, item["content_sha256"]) for name, item in value["data"].items() if name != "constraints")))
         object.__setattr__(self, "primary_sha256", primary_input_digest(value))
@@ -86,6 +90,7 @@ class _SessionState:
         self.token = uuid4().hex
         self.snapshots = {}
         self.products = {}
+        self.product_records = {}
         self.input_records = {}
         self.replays = {}
         self.execution_quotes = {}
@@ -171,10 +176,12 @@ def prepare_equity(access, request, *, execution):
                 request = replace(request, prepared=data.reference)
             products, identities = fetch_equity_products(
                 access.data, definition, request.request_items(spec), request.prepared)
+            records = {key: _records(frame) for key, frame in products.items()}
             artifact = EquityArtifact("equity_input", _bytes({"schema": "equity-input/v2",
-                "products": {key: _records(frame) for key, frame in products.items()}, "data": identities}))
+                "products": records, "data": identities}))
             snapshot = EquityInputSnapshot(artifact)
             state.products[snapshot.sha256] = products
+            state.product_records[snapshot.sha256] = records
             cached = (request.prepared, snapshot, identities)
             state.snapshots[query_identity] = cached
             state.snapshots[_query_identity(request, spec)] = cached
@@ -192,7 +199,8 @@ def prepare_equity(access, request, *, execution):
         fact_key = (snapshot.sha256, request.initial_cash, request.fee_rate, spec.fingerprint,
                      definition.execution_input)
         if fact_key not in state.input_fact_hashes:
-            state.input_fact_hashes[fact_key] = equity_hash(_audit_inputs(request, spec, state.products[snapshot.sha256]))
+            state.input_fact_hashes[fact_key] = equity_hash(
+                _audit_inputs(request, spec, state.product_records[snapshot.sha256]))
         facts_hash = state.input_fact_hashes[fact_key]
         if request.audit_inputs_sha256 is not None and request.audit_inputs_sha256 != facts_hash:
             raise ValueError("equity audit input fingerprint differs")
@@ -253,7 +261,7 @@ class _ReplayAccountRequest:
 
 def pinned_step_data(dataflows, reference, windows):
     """A research worker can only read its task's fixed assets and grants."""
-    return _step_data_loader(dataflows.prepared_reader(reference), reference, windows)
+    return _step_data_loader(dataflows.prepared_step_reader(reference), reference, windows)
 
 
 def _step_data_loader(fetch, reference, windows):
@@ -270,7 +278,7 @@ def _open_step_reader(space, reference):
     dataflows = Dataflows(base_dir=space.base_dir, space=space.space, providers=ProviderConfig(bindings={}))
     if dataflows.binding != space:
         raise ValueError('research worker reopened a different DFLS space')
-    return dataflows.prepared_reader(reference)
+    return dataflows.prepared_step_reader(reference)
 
 
 # Transported tasks run in the session's spawned pool. Each worker retains only
@@ -407,7 +415,7 @@ def _record_timing(state, prepared, benchmark, timing):
 def _account_output_context(state, prepared, *, benchmark):
     digest = prepared.snapshot.sha256
     if digest not in state.input_records:
-        products = _read(prepared.snapshot.artifact.content)["products"]
+        products = state.product_records[digest]
         state.input_records[digest] = (
             tuple(products["bars"]),
             tuple(products["execution:bars"]) if "execution:bars" in products else None,

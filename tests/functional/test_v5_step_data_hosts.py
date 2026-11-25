@@ -1,4 +1,4 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,11 +91,17 @@ def test_step_reads_use_isolated_research_and_account_spaces(tmp_path, monkeypat
     client = SimpleNamespace(inspection_permit=None, account_dataflows=accounts)
     candidate = SimpleNamespace(definition=SimpleNamespace(step_data_inputs=declarations))
 
-    def run(load):
+    def run(load, *, frames=None):
         data = StepData(declarations, as_of=first_bar_end, observed_through=first_bar_end,
                         load=load, source_root=source)
         for window in reads:
-            assert len(data.fetch(window)) == 1
+            frame = data.fetch(window)
+            assert len(frame) == 1
+            if frames is not None:
+                frames[window] = frame.tail(1).to_dict('records')
+            if window.name == stock.name:
+                frame.loc[0, 'Close'] = 2.
+                assert data.fetch(window).loc[0, 'Close'] == 1.
         receipts = data.receipts()
         data.close()
         return receipts
@@ -110,9 +116,28 @@ def test_step_reads_use_isolated_research_and_account_spaces(tmp_path, monkeypat
 
     monkeypatch.setattr(study, "_fetch_prepared", count_stock_reads)
     offline = pinned_step_data(study, prepared.reference, grants)
-    historical = run(offline)
+    indexed_records, ordinary_records = {}, {}
+    historical = run(offline, frames=indexed_records)
     assert run(offline) == historical
+    assert stock_reads == []
+    def ordinary(window, request):
+        return prepared.reference, study.fetch(request, prepared=prepared.reference)
+
+    assert run(ordinary, frames=ordinary_records) == historical
+    assert indexed_records == ordinary_records
     assert len(stock_reads) == 1
+    def delayed(load):
+        cutoff = first_bar_end + timedelta(minutes=30)
+        data = StepData(declarations, as_of=cutoff, observed_through=cutoff, load=load,
+                        source_root=source, equity_latency_seconds=60)
+        frame = data.fetch(StepDataWindow(industry.name, day, day))
+        receipt, = data.receipts()
+        data.close()
+        assert list(frame.Date) == [first_bar_end]
+        assert receipt.prepared_slice_sha256 != receipt.visible_slice_sha256
+        return receipt
+
+    assert delayed(offline) == delayed(ordinary)
     online = run(EquityRuntimeAdviceClient._step_loader(client, 'account', candidate, None, None))
     replayed = run(EquityRuntimeAdviceClient._step_loader(client, 'account', candidate,
         tuple(row.to_dict() for row in online), None))

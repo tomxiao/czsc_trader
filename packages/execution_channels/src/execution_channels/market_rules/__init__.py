@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal
 from enum import StrEnum
+from functools import lru_cache
 from hashlib import sha256
 import json
 
@@ -60,8 +61,15 @@ class MarketRule:
 
     @property
     def fingerprint(self):
-        payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), default=str)
-        return sha256(payload.encode()).hexdigest()
+        return _market_rule_fingerprint(self, str(self.price_tick))
+
+
+@lru_cache(maxsize=128)
+def _market_rule_fingerprint(rule, tick):
+    # Decimal equality ignores trailing zeros, which the fingerprint retains.
+    payload = json.dumps({**asdict(rule), "price_tick": tick}, sort_keys=True,
+                         separators=(",", ":"), default=str)
+    return sha256(payload.encode()).hexdigest()
 
 
 _BASE_DATE = date(2000, 1, 1)

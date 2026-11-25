@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import re
 from zoneinfo import ZoneInfo
@@ -14,6 +14,7 @@ from dataflows import (
     canonical_frame_sha256,
 )
 from dataflows.contract import EvidenceParameters
+from dataflows.prepared_bar_slices import PreparedBarSlice
 
 from .dataset_observations import FrozenDataAsset, ObservationAvailability
 
@@ -145,8 +146,12 @@ class StepDataRead:
     rows: int
 
     def to_dict(self):
-        return {**asdict(self), 'window': self.window.to_dict(),
-                'prepared': {key: str(value) for key, value in asdict(self.prepared).items()}}
+        return {'window': self.window.to_dict(),
+                'prepared': {'space_id': str(self.prepared.space_id), 'preparation_id': str(self.prepared.preparation_id),
+                             'manifest_sha256': self.prepared.manifest_sha256},
+                'prepared_slice_sha256': self.prepared_slice_sha256,
+                'visible_slice_sha256': self.visible_slice_sha256, 'as_of': self.as_of,
+                'observed_through': self.observed_through, 'first': self.first, 'last': self.last, 'rows': self.rows}
 
     @classmethod
     def from_dict(cls, value):
@@ -173,6 +178,7 @@ class StepData:
         self._load = load
         self._source_root = source_root
         self._equity_latency_seconds = equity_latency_seconds
+        self._equity_availability_cutoff = None
         self._cache = {}
         self._reads = []
         self._failed = False
@@ -194,33 +200,60 @@ class StepData:
                 reference, result = self._load(window, request)
                 if type(reference) is not PreparedDataRef:
                     raise TypeError('strategy read requires a prepared DFLS reference')
-                if not result.ready:
-                    raise ValueError(f'STRATEGY_DATA_UNAVAILABLE {window.name}: {result.error}')
-                if item.dataset in _HFQ_PRODUCTS and result.identity.metadata.get('adjustment') != 'hfq':
-                    raise ValueError('strategy quotation requires HFQ')
-                if item.asset is not None and (
-                        result.identity.metadata.get('source_sha256') != item.asset.sha256
-                        or result.identity.metadata.get('source_path') != item.asset.relative_path):
-                    raise ValueError('strategy feature evidence differs from the frozen asset')
-                visible = self._visible(result, item, zone)
+                if type(result) is PreparedBarSlice:
+                    if item.dataset is not Dataset.EQUITY_BARS:
+                        raise ValueError('prepared equity slice differs from the declared input')
+                    visible = self._bar_visible(result, item, zone)
+                    prepared_digest = result.content_sha256
+                else:
+                    if not result.ready:
+                        raise ValueError(f'STRATEGY_DATA_UNAVAILABLE {window.name}: {result.error}')
+                    if item.dataset in _HFQ_PRODUCTS and result.identity.metadata.get('adjustment') != 'hfq':
+                        raise ValueError('strategy quotation requires HFQ')
+                    if item.asset is not None and (
+                            result.identity.metadata.get('source_sha256') != item.asset.sha256
+                            or result.identity.metadata.get('source_path') != item.asset.relative_path):
+                        raise ValueError('strategy feature evidence differs from the frozen asset')
+                    temporal = result.identity.temporal_contract
+                    visible = self._visible(result.dataframe, temporal.source_time_field,
+                                            temporal.availability_time_field, item, zone)
+                    prepared_digest = result.identity.content_sha256
                 if visible.empty:
                     raise ValueError('STRATEGY_DATA_UNAVAILABLE: no visible rows')
-                self._reads.append(StepDataRead(window, reference, result.identity.content_sha256,
-                    canonical_frame_sha256(visible), self._as_of.isoformat(), self._observed_through.isoformat(),
-                    visible.Date.iloc[0].isoformat(),
-                    visible.Date.iloc[-1].isoformat(), len(visible)))
+                if type(result) is PreparedBarSlice and visible is result.dataframe:
+                    visible_digest, first, last = prepared_digest, result.first, result.last
+                else:
+                    visible_digest = canonical_frame_sha256(visible)
+                    first, last = visible.Date.iloc[0].isoformat(), visible.Date.iloc[-1].isoformat()
+                self._reads.append(StepDataRead(window, reference, prepared_digest,
+                    visible_digest, self._as_of.isoformat(), self._observed_through.isoformat(),
+                    first, last, len(visible)))
                 self._cache[window] = visible
             return self._cache[window].copy(deep=True)
         except Exception:
             self._failed = True
             raise
 
-    def _visible(self, result, item, zone):
-        import pandas as pd
+    def _bar_visible(self, result, item, zone):
         frame = result.dataframe
-        temporal = result.identity.temporal_contract
-        source = pd.to_datetime(frame[temporal.source_time_field], errors='raise')
-        available = pd.to_datetime(frame[temporal.availability_time_field], errors='raise')
+        if (item.availability.available_time != '00:00' or item.availability.day_offset != 0
+                or zone.key not in ('America/New_York', 'Asia/Shanghai')):
+            return self._visible(frame, 'Date', 'AvailableDate', item, zone)
+        # For these exchange clocks the same-day midnight floor is always
+        # earlier than the completed source bar. DFLS already checked the dtypes.
+        if self._equity_availability_cutoff is None:
+            self._equity_availability_cutoff = self._as_of.astimezone(timezone.utc) - timedelta(
+                seconds=self._equity_latency_seconds)
+        cutoff = self._equity_availability_cutoff
+        if result.source_end <= self._observed_through and result.available_end <= cutoff:
+            return frame
+        visible = (frame['Date'].array <= self._observed_through) & (frame['AvailableDate'].array <= cutoff)
+        return frame.loc[visible].reset_index(drop=True)
+
+    def _visible(self, frame, source_field, availability_field, item, zone):
+        import pandas as pd
+        source = pd.to_datetime(frame[source_field], errors='raise')
+        available = pd.to_datetime(frame[availability_field], errors='raise')
         if source.isna().any() or available.isna().any():
             raise ValueError('strategy data contains missing timestamps')
         def localize(values):

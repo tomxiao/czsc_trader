@@ -372,7 +372,14 @@ _DATASET_FIELDS: dict[str, tuple[set[str], set[str]]] = {
 def canonical_frame_sha256(dataframe: pd.DataFrame) -> str:
     """Hash dataframe content, column order, dtypes and index deterministically."""
 
-    digest = hashlib.sha256()
+    digest = hashlib.sha256(_frame_hash_schema(dataframe))
+    # Hash only frame content; source attrs retain their quality evidence.
+    numerical = pd.DataFrame(dataframe, copy=False)
+    digest.update(pd.util.hash_pandas_object(numerical, index=True).values.tobytes())
+    return digest.hexdigest()
+
+
+def _frame_hash_schema(dataframe: pd.DataFrame) -> bytes:
     def dtype_schema(dtype):
         if isinstance(dtype, pd.CategoricalDtype):
             return {"dtype": "category", "ordered": dtype.ordered,
@@ -390,11 +397,7 @@ def canonical_frame_sha256(dataframe: pd.DataFrame) -> str:
                   if isinstance(dataframe.index, pd.MultiIndex)
                   else [dtype_schema(dataframe.index.dtype)]},
     }
-    digest.update(json.dumps(schema, separators=(",", ":")).encode("utf-8"))
-    # Hash only frame content; source attrs retain their quality evidence.
-    numerical = pd.DataFrame(dataframe, copy=False)
-    digest.update(pd.util.hash_pandas_object(numerical, index=True).values.tobytes())
-    return digest.hexdigest()
+    return json.dumps(schema, separators=(",", ":")).encode("utf-8")
 
 
 def _validate_provider_output(
@@ -1437,6 +1440,79 @@ class Dataflows:
                 last_daily = (request, replace(result, dataframe=result.dataframe.copy(deep=True)),
                               pickle.dumps(dict(result.identity.metadata), protocol=5))
             return result
+
+        return fetch
+
+    def prepared_step_reader(self, prepared: PreparedDataRef):
+        """Read fixed historical inputs using indexed slices for qualified equity assets."""
+        from .contract import EquityDataRequest, _equity_request_bounds
+        from .prepared_bar_slices import PreparedBarSlices, indexable_bar_dtype
+
+        standard = self.prepared_reader(prepared)
+
+        @lru_cache(maxsize=1)
+        def index():
+            entries = {}
+            for row in self._store.load_preparation(prepared):
+                item = row["request"]
+                if item["dataset"] == Dataset.EQUITY_BARS:
+                    p = item["parameters"]
+                    instrument, source, query = p["instrument"], p["source"], p["query"]
+                    key = (instrument["market"], instrument["asset_class"], instrument["symbol"],
+                           source["provider"], source["revision"], query["frequency"], query["adjustment"],
+                           query["session"])
+                    selection = (item["start"], item["end"], query.get("completed_through"),
+                                 row["asset_id"], row.get("data_contract_version"))
+                    entries.setdefault(key, {})[selection] = row
+            return entries
+
+        @lru_cache(maxsize=8)
+        def bind(selection):
+            entries = index().get(selection, {})
+            if len(entries) != 1:
+                return None  # The general reader checks overlapping assets.
+            entry, = entries.values()
+            raw = self._store.read(entry["asset_id"])
+            self._require_contract_version(entry.get("data_contract_version"), location="preparation")
+            metadata = raw.identity.metadata
+            self._require_contract_version(metadata.get("data_contract_version"), location="asset")
+            window = entry["request"]
+            if (raw.identity.dataset != Dataset.EQUITY_BARS or raw.identity.symbol != selection[2]
+                    or metadata.get("adjustment") != "hfq"
+                    or metadata.get("source_time_field") != "Date"
+                    or metadata.get("availability_time_field") != "AvailableDate"
+                    or not raw.dataframe.columns.is_unique
+                    or not all(indexable_bar_dtype(kind) for kind in raw.dataframe.dtypes)
+                    or metadata.get("maximum_start_lag_days") is not None
+                    or tuple(metadata.get("primary_key", ("Date",))) != ("Date",)):
+                return None
+            dates = raw.dataframe["Date"]
+            ready = raw.dataframe["AvailableDate"]
+            if (not isinstance(dates.dtype, pd.DatetimeTZDtype) or not isinstance(ready.dtype, pd.DatetimeTZDtype)
+                    or dates.hasnans or ready.hasnans or not dates.is_monotonic_increasing or not dates.is_unique):
+                return None
+            cutoff = window["parameters"]["query"].get("completed_through")
+            return (pd.Timestamp(window["start"]), _end_timestamp(window["end"]),
+                    None if cutoff is None else pd.Timestamp(cutoff), PreparedBarSlices(raw, _frame_hash_schema))
+
+        def fetch(request: DataRequest):
+            if type(request) is EquityDataRequest and request.dataset is Dataset.EQUITY_BARS:
+                p = request.parameters
+                selector = (p.instrument.market, p.instrument.asset_class, p.instrument.symbol, p.source.provider,
+                            p.source.revision, p.query.frequency, p.query.adjustment, p.query.session)
+                try:
+                    pinned = bind(selector)
+                except (StoreError, DataflowError, KeyError, TypeError, ValueError):
+                    return standard(request)
+                if pinned is not None:
+                    lo, hi, last_completed, asset = pinned
+                    start, end = _equity_request_bounds(p.instrument.timezone, p.query.start, p.query.end)
+                    cutoff = p.query.completed_through
+                    if lo <= start and end <= hi and (last_completed is None or (cutoff or end) <= last_completed):
+                        result = asset.read(start, end, cutoff)
+                        if result is not None:
+                            return result
+            return standard(request)
 
         return fetch
 

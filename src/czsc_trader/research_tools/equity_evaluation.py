@@ -279,16 +279,16 @@ def fetch_equity_products(dataflows, definition, items, reference):
 TRADING_INCOME_POLICY = "EXCLUDE_NON_TRADING_INCOME"
 
 
-def _audit_inputs(request, specification, products):
-    inputs = {"bars": _records(products["bars"]), "price_basis": "HFQ", "quantity_basis": "SIMULATED_INTEGER_UNITS",
-              "constraints": _records(products["constraints"]), "specification": asdict(specification),
+def _audit_inputs(request, specification, records):
+    inputs = {"bars": records["bars"], "price_basis": "HFQ", "quantity_basis": "SIMULATED_INTEGER_UNITS",
+              "constraints": records["constraints"], "specification": asdict(specification),
               "initial_cash": request.initial_cash, "fee_rate": request.fee_rate}
     definition = request.candidate.definition
-    decision_inputs = {"sessions": _records(products["sessions"])}
+    decision_inputs = {"sessions": records["sessions"]}
     if definition.execution_input is not None:
         item = definition.execution_input
-        decision_inputs['execution'] = {'bars': _records(products[item.data_key(EquityProduct.BARS)]),
-            'sessions': _records(products[item.data_key(EquityProduct.SESSIONS)])}
+        decision_inputs['execution'] = {'bars': records[item.data_key(EquityProduct.BARS)],
+            'sessions': records[item.data_key(EquityProduct.SESSIONS)]}
     inputs["decision_inputs"] = decision_inputs
     return inputs
 

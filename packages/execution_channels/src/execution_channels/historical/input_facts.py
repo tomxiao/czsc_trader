@@ -25,6 +25,9 @@ def normalize_constraint_times(record: Mapping[str, object]) -> dict[str, object
         if type(value) is datetime and value.utcoffset() is not None:
             result[name] = value.astimezone(timezone.utc)
             continue
+        if type(value) is pd.Timestamp and value.tzinfo is not None and value.utcoffset() is not None:
+            result[name] = value.tz_convert('UTC').to_pydatetime(warn=False)
+            continue
         if not isinstance(value, (str, datetime, pd.Timestamp)) or pd.isna(value):
             raise ValueError(f'execution constraint {name} requires a nonmissing aware timestamp')
         try:

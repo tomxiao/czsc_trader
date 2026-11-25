@@ -28,6 +28,11 @@ from .input_facts import normalize_constraint_times
 
 def _serial(value):
     def facts(item):
+        kind = type(item)
+        if item is None or kind in (str, int, bool):
+            return item
+        if kind is float and math.isfinite(item):
+            return item
         if is_dataclass(item):
             return {field.name: facts(getattr(item, field.name)) for field in fields(item)}
         if isinstance(item, Mapping):
@@ -38,8 +43,6 @@ def _serial(value):
             return item.isoformat()
         if isinstance(item, Decimal):
             return str(item)
-        if item is None or type(item) is bool:
-            return item
         if isinstance(item, str):
             return str(item)
         if isinstance(item, int):
