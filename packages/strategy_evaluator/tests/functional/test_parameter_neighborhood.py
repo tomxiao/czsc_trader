@@ -13,6 +13,7 @@ from strategy_evaluator.parameter_neighborhood import (
     BoundedLocalStep,
     BooleanDomain,
     CategoricalDomain,
+    DeclaredParameterPointSet,
     ExplicitValues,
     IntegerDomain,
     NamedParameterValue,
@@ -65,6 +66,36 @@ def rows(design):
 
 def counts(result):
     return {r.reason: r.count for r in result.rejections}
+
+
+def test_declared_coordinates_check_only_selected_constraints_and_exact_axis_choices():
+    allocation = axis(center=1.0, domain=RealDomain(0.95, 2.0, lower_closed=False),
+                      rule=BoundedLocalStep(RelativeChangeLimit(.05)))
+    req = request(allocation, purpose=StudyPurpose.LOCAL_SENSITIVITY, limit=1)
+    calls = []
+
+    def feasibility(values):
+        calls.append(values)
+        return True
+
+    center = (NamedParameterValue(allocation.name, 1.0),)
+    point = (NamedParameterValue(allocation.name, 1.05),)
+    selected = DeclaredParameterPointSet.from_points(req, (point,), "d" * 64, feasibility=feasibility)
+    assert calls == [center, point]
+    assert selected.point_indices == (1,)
+    assert selected.bind_point(1).values == point
+    assert DeclaredParameterPointSet.from_dict(selected.to_dict()) == selected
+    for invalid, message in ((center, "is the center"),
+                             ((NamedParameterValue(allocation.name, .95),), "outside legal"),
+                             ((NamedParameterValue(allocation.name, 1),), "outside legal")):
+        with pytest.raises(ValueError, match=message):
+            DeclaredParameterPointSet.from_points(req, (invalid,), "d" * 64, feasibility=feasibility)
+    with pytest.raises(ValueError, match="violates constraint"):
+        DeclaredParameterPointSet.from_points(req, (point,), "d" * 64,
+                                              feasibility=lambda values: values != point)
+    with pytest.raises(ValueError, match="resource limit"):
+        DeclaredParameterPointSet.from_points(req, (point, point), "d" * 64, feasibility=feasibility)
+    assert calls == [center, point]
 
 
 @pytest.mark.risk_cases('SE-15-C01')

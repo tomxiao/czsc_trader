@@ -126,14 +126,25 @@ def test_complete_projection_matches_full_v8_v6_quantiles_targets_and_ranking():
 def declared_request():
     original = economic_request()
     selected = (1, 4, 7)
-    designs = tuple(se.DeclaredParameterPointSet(x, selected, "d" * 64) for x in original.parameter_designs)
-    links = tuple(x for x in original.perturbations if x.parameter_point.point_index in selected)
-    items = tuple(x for x in original.evidence if x.parent is None or x.parameter_point.point_index in selected)
-    return replace(original, parameter_designs=designs, perturbations=links, evidence=items)
+    designs = []
+    bindings = {}
+    for full in original.parameter_designs:
+        source = se.ParameterNeighborhoodRequest(full.center, full.protocol, full.space)
+        design = se.DeclaredParameterPointSet.from_points(source,
+            tuple(full.points[index].values for index in selected), "d" * 64, feasibility=lambda point: True)
+        designs.append(design)
+        for index, point_id in zip(selected, design.point_indices, strict=True):
+            bindings[full.center, index] = design.bind_point(point_id)
+    links = tuple(replace(link, parameter_point=bindings[link.parent, link.parameter_point.point_index])
+                  for link in original.perturbations if link.parameter_point.point_index in selected)
+    items = tuple(evidence if evidence.parent is None else replace(evidence,
+        parameter_point=bindings[evidence.parent, evidence.parameter_point.point_index])
+        for evidence in original.evidence if evidence.parent is None or evidence.parameter_point.point_index in selected)
+    return replace(original, parameter_designs=tuple(designs), perturbations=links, evidence=items)
 
 
 @pytest.mark.risk_cases('SE-18-C01')
-def test_declared_subset_preserves_source_bindings_denominator_quantiles_and_ranking():
+def test_declared_subset_preserves_bindings_denominator_quantiles_and_ranking():
     missing = False
     raw = declared_request()
     numeric = projected_request(raw)
@@ -145,10 +156,10 @@ def test_declared_subset_preserves_source_bindings_denominator_quantiles_and_ran
     result = comparison(raw, panel, contract)
     for index, row in enumerate(panel.rows):
         context = row.parameter_context
-        assert context.point_indices == (1, 4, 7)
+        assert context.point_indices == (2, 5, 8)
         assert context.prescribed_points == 3
         assert context.valid_points == (2 if missing and index == 1 else 3)
-        assert {x.point_index for x in row.parameter_performances} <= {1, 4, 7}
+        assert {x.point_index for x in row.parameter_performances} <= {2, 5, 8}
         expected = se.TargetCheckStatus.INDETERMINATE if missing and index == 1 else se.TargetCheckStatus.PASSED
         ranked = next(x for x in result.rows if x.candidate == row.candidate)
         assert ranked.target_checks[1].status is expected
@@ -166,7 +177,7 @@ def test_declared_subset_preserves_source_bindings_denominator_quantiles_and_ran
         comparison(raw, panel)
     with pytest.raises(ValueError, match="construction differs"):
         comparison(raw, panel, replace(contract, construction_sha256="e" * 64))
-    assert raw.parameter_designs[0].bind_point(7) == raw.parameter_designs[0].source_design.bind_point(7)
+    assert raw.parameter_designs[0].bind_point(8).design_sha256 == raw.parameter_designs[0].sha256
     if not missing:
         assert se.assess_candidates(raw).rows == panel.rows
 
@@ -177,8 +188,10 @@ def test_declared_subset_preserves_source_bindings_denominator_quantiles_and_ran
 ])
 @pytest.mark.risk_cases('SE-18-C02', 'SE-18-C03')
 def test_declared_point_set_rejects_invalid_or_ambiguous_source_coordinates(indices):
+    full = economic_request().parameter_designs[0]
+    source = se.ParameterNeighborhoodRequest(full.center, full.protocol, full.space)
     with pytest.raises((ValueError, TypeError)):
-        se.DeclaredParameterPointSet(economic_request().parameter_designs[0], indices, "d" * 64)
+        se.DeclaredParameterPointSet(source, indices, "d" * 64)
 
 
 

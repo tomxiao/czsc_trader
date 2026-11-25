@@ -1,4 +1,4 @@
-"""Typed, complete Cartesian parameter neighborhoods, without account semantics."""
+"""Typed Cartesian neighborhoods and explicitly selected parameter points."""
 
 from __future__ import annotations
 
@@ -292,6 +292,11 @@ class ParameterAxis(m.ResearchRecord):
     @property
     def kind(self):
         return domain_kind(self.domain)
+
+    @cached_property
+    def legal_choices(self) -> tuple[ParameterValue, ...]:
+        """Unique in-domain choices in declaration order, starting with the center."""
+        return tuple(dict.fromkeys(value for value in _choices(self) if _contains(self.domain, value)))
 
     def validate(self):
         m.require(
@@ -701,40 +706,98 @@ class ParameterNeighborhoodDesign(m.ResearchRecord):
 
 @dataclass(frozen=True)
 class DeclaredParameterPointSet(m.ResearchRecord):
-    """An explicit selection, retaining the original design and point bindings.
+    """A finite selection from explicit axes, without materializing the grid.
 
-    The source protocol describes the coordinate domain. construction_sha256
-    identifies the caller's selection contract, not Cartesian completeness or
-    a statistical certification of that selection.
+    Selections built from axes use mixed-radix indices over legal axis choices,
+    with the center first on each axis. These indices precede joint constraint
+    filtering.
     """
 
-    source_design: ParameterNeighborhoodDesign
+    source: ParameterNeighborhoodRequest
     point_indices: tuple[int, ...]
     construction_sha256: str
 
-    def validate(self):
-        m.require(self.source_design.protocol.version == "parameter-cartesian-neighborhood-v2",
+    @classmethod
+    def from_points(
+        cls,
+        source: ParameterNeighborhoodRequest,
+        points: tuple[tuple[NamedParameterValue, ...], ...],
+        construction_sha256: str,
+        *,
+        feasibility: Callable[[tuple[NamedParameterValue, ...]], bool],
+    ) -> DeclaredParameterPointSet:
+        """Validate the center and the caller's selected coordinates only."""
+        if type(source) is not ParameterNeighborhoodRequest:
+            raise TypeError("source requires a ParameterNeighborhoodRequest")
+        if not callable(feasibility):
+            raise TypeError("feasibility must be callable")
+        m.require(type(points) is tuple and 0 < len(points) <= source.protocol.max_combinations,
+                  "declared point count outside resource limit")
+        m.require(source.protocol.version == "parameter-cartesian-neighborhood-v2",
                   "declared point sets require a current source design")
+        names = tuple(axis.name for axis in source.space.axes)
+        positions = tuple({(type(value), value): i for i, value in enumerate(axis.legal_choices)}
+                          for axis in source.space.axes)
+        indices = []
+        for point in points:
+            m.require(type(point) is tuple and all(type(value) is NamedParameterValue for value in point),
+                      "declared point requires typed named values")
+            m.require(tuple(value.name for value in point) == names, "named point axes differ")
+            index = 0
+            for value, axis in zip(point, positions, strict=True):
+                key = (type(value.value), value.value)
+                m.require(key in axis, "declared point outside legal axis choices")
+                index = index * len(axis) + axis[key]
+            m.require(index != 0, "declared point is the center")
+            indices.append(index)
+        selected = cls(source, tuple(indices), construction_sha256)
+        center = tuple(NamedParameterValue(axis.name, axis.center) for axis in source.space.axes)
+        for point in (center, *points):
+            decision = feasibility(point)
+            if type(decision) is not bool:
+                raise TypeError("feasibility must return bool")
+            m.require(decision, "declared point or center violates constraint")
+        return selected
+
+    def validate(self):
+        m.require(self.protocol.version == "parameter-cartesian-neighborhood-v2",
+                  "declared point sets require a current axis contract")
         m.require(bool(self.point_indices), "declared point set must be nonempty")
         m.unique(self.point_indices, "declared source point")
-        m.require(all(0 <= i < self.source_design.point_count for i in self.point_indices),
-                  "declared source point outside design")
+        m.require(len(self.point_indices) <= self.protocol.max_combinations,
+                  "declared point count outside resource limit")
+        size = math.prod(map(len, self._axis_choices))
+        m.require(all(0 < i < size for i in self.point_indices),
+                  "declared source point outside design or is center")
+
+    @cached_property
+    def _axis_choices(self):
+        return tuple(axis.legal_choices for axis in self.space.axes)
 
     @property
     def center(self):
-        return self.source_design.center
+        return self.source.center
 
     @property
     def protocol(self):
-        return self.source_design.protocol
+        return self.source.protocol
 
     @property
     def space(self):
-        return self.source_design.space
+        return self.source.space
 
     @cached_property
     def points(self):
-        return tuple(self.source_design.points[i] for i in self.point_indices)
+        points = []
+        axes = tuple(zip(self.space.axes, self._axis_choices, strict=True))
+        for index in self.point_indices:
+            remaining = index
+            values = []
+            for axis, choices in reversed(axes):
+                remaining, offset = divmod(remaining, len(choices))
+                values.append(NamedParameterValue(axis.name, choices[offset]))
+            points.append(ParameterNeighborhoodPoint(index, tuple(reversed(values))))
+        return tuple(points)
 
     @property
     def point_count(self):
@@ -747,17 +810,16 @@ class DeclaredParameterPointSet(m.ResearchRecord):
     @cached_property
     def comparison_sha256(self):
         return m.digest(("DECLARED_POINT_SET", self.construction_sha256,
-                         self.source_design.sha256, self.point_indices))
+                         self.source.sha256, self.point_indices))
 
     def bind_point(self, index):
-        if type(index) is not int or index not in self._point_index_set:
+        if type(index) is not int or index not in self._points_by_index:
             raise ValueError("point index outside declared point set")
-        return self.source_design.bind_point(index)
+        return ParameterNeighborhoodBinding(self.sha256, index, self._points_by_index[index].values)
 
     @cached_property
-    def _point_index_set(self):
-        return frozenset(self.point_indices)
-
+    def _points_by_index(self):
+        return {point.index: point for point in self.points}
 
 @dataclass(frozen=True)
 class ParameterNeighborhoodResult(m.ResearchRecord):

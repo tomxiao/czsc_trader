@@ -11,9 +11,9 @@ from strategy_evaluator import research_models as m
 from strategy_evaluator import (
     AssessmentCandidate, BoundedLocalStep, CandidatePerformanceAssessmentRequest,
     CategoricalDomain, DeclaredParameterPointSet, DeclaredPointSetComparisonContract,
-    ExplicitValues, IntegerDomain, ParameterAxis, ParameterNeighborhoodProtocol,
+    ExplicitValues, IntegerDomain, NamedParameterValue, ParameterAxis, ParameterNeighborhoodProtocol,
     ParameterNeighborhoodRequest, ParameterNeighborhoodSpace, RealDomain,
-    RelativeChangeLimit, assess_candidates, build_parameter_neighborhood_design,
+    RelativeChangeLimit, assess_candidates,
     compare_candidates, project_parameter_performance,
 )
 from strategy_runtime import canonical_sha256, equity_source_hash
@@ -69,12 +69,14 @@ def mixed_plan(tmp_path, market):
             ParameterAxis("mode", "hold", CategoricalDomain(("hold", "exit")),
                           ExplicitValues(("hold",)), ("mode",), "category"),
         )
-        source_design = build_parameter_neighborhood_design(ParameterNeighborhoodRequest(
+        source_contract = ParameterNeighborhoodRequest(
             AssessmentCandidate("S999-C0001", definition.content_identity.content_sha256),
-            ParameterNeighborhoodProtocol(), ParameterNeighborhoodSpace(axes, mapping.sha256, feasible.sha256)),
-            feasibility=lambda values: True).design
-        assert source_design.point_count == 8
-        geometry = DeclaredParameterPointSet(source_design, (0, 7), "d" * 64)
+            ParameterNeighborhoodProtocol(), ParameterNeighborhoodSpace(axes, mapping.sha256, feasible.sha256))
+        coordinates = tuple(tuple(NamedParameterValue(axis.name, axis.legal_choices[index])
+                                  for axis, index in zip(axes, positions, strict=True))
+                            for positions in ((0, 1, 0, 0), (2, 2, 0, 0)))
+        geometry = DeclaredParameterPointSet.from_points(source_contract, coordinates, "d" * 64,
+                                                         feasibility=lambda values: True)
         selected = tuple({value.name: value.value for value in point.values} for point in geometry.points)
         assert {point["lookback"] for point in selected} == {19, 21}
         assert any(point["threshold"] != parameters["threshold"] for point in selected)
@@ -121,7 +123,7 @@ def test_TDR_12_C06_mixed_parameter_calmar_schema15_delivery_is_storage_only(tmp
             protocol=m.CalmarSelfCheckProtocol.from_dict(protocol), evidence=tuple(facts[:2]),
             perturbations=links, incomplete=(), parameter_designs=(plan.design,)),
             tuple(project_parameter_performance(fact) for fact in facts[2:]))
-        assert tuple(point.parameter_point.point_index for point in assessment.parameter_evidence) == (0, 7)
+        assert tuple(point.parameter_point.point_index for point in assessment.parameter_evidence) == (1, 8)
         panel = assess_candidates(assessment)
         targets = (
             m.ResearchTarget("center", m.ResearchMetric.NET_CALMAR, lower=m.ConstantBound(-1e100, True)),

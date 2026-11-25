@@ -1708,7 +1708,7 @@ class DeclaredPointSetComparisonContract(ResearchRecord):
                 "declared comparison requires declared point sets")
         require(design.construction_sha256 == self.construction_sha256,
                 "declared point construction differs")
-        return (self.construction_sha256, self.source_scale._scale_signature(design.source_design))
+        return (self.construction_sha256, self.source_scale._scale_signature(design.source))
 
 
 @dataclass(frozen=True)

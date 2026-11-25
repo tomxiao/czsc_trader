@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache
 import json
@@ -112,6 +113,8 @@ class ParameterEvaluationPlan(_Record):
             raise ValueError("parameter mapping and feasibility evidence must belong to center family")
         if any(x.candidate.candidate_id.split("-", 1)[0] != family for x in self.children):
             raise ValueError("parameter children must belong to center strategy family")
+        if type(self.design) is DeclaredParameterPointSet:
+            _validate_declared_payloads(self.design, self.center, self.children)
         if self.schema_version in (3, 4) and not self.design.is_applicable:
             if type(_parameter_payload(json.loads(self.center.payload_json)).get("parameters")) is not dict:
                 raise ValueError("not-applicable plan requires an explicit parameter object")
@@ -261,6 +264,36 @@ def _parameter_payload(payload):
         raise ValueError("equity parameter payload has ambiguous parameter fields")
     payload["parameters"] = json.loads(payload["equity_definition"].pop("parameters_json"))
     return payload
+
+
+def _validate_declared_payloads(design, center, children):
+    def parameters(candidate):
+        values = _parameter_payload(json.loads(candidate.payload_json)).get("parameters")
+        if type(values) is not dict:
+            raise ValueError("declared point requires an explicit parameter object")
+        return values
+
+    def parent_at(values, path):
+        for key in path[:-1]:
+            values = values.get(key)
+            if type(values) is not dict:
+                raise ValueError("declared axis path missing in parameter payload")
+        return values
+
+    baseline = parameters(center)
+    axes = design.space.axes
+    for axis in axes:
+        path = axis.payload_path
+        actual = parent_at(baseline, path).get(path[-1])
+        if type(actual) is not type(axis.center) or actual != axis.center:
+            raise ValueError(f"declared axis {axis.name!r} differs from center parameter")
+    for point, child in zip(design.points, children, strict=True):
+        expected = deepcopy(baseline)
+        for axis, value in zip(axes, point.values, strict=True):
+            path = axis.payload_path
+            parent_at(expected, path)[path[-1]] = value.value
+        if _payload_json(parameters(child)) != _payload_json(expected):
+            raise ValueError(f"candidate parameters differ from declared point {point.index}")
 
 
 def equity_planned_identity(payload):
