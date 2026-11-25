@@ -84,13 +84,8 @@ from strategy_runtime import StepDataWindow
 _ZONE = ZoneInfo("America/New_York")
 
 
-def bars(ctx, name, first, last, count=None):
-    frame = ctx.dfls.fetch(StepDataWindow(name, first, last))
-    if count is not None:
-        if len(frame) < count:
-            raise ValueError(f"{name}: 已完结行情不足 {count} 根")
-        frame = frame.tail(count)
-    return tuple(frame.to_dict("records"))
+def last_bar(ctx, name, day):
+    return ctx.dfls.last(StepDataWindow(name, day, day))
 
 
 def step(ctx, state):
@@ -113,7 +108,7 @@ def step(ctx, state):
     day = observed.astimezone(_ZONE).date()
     previous_day = min(day, ctx.session.session_date - timedelta(days=1))
     first = previous_day - timedelta(days=119)
-    latest = bars(ctx, "mu_intraday", day, day)[-1]
+    latest = last_bar(ctx, "mu_intraday", day)
     if latest["Date"] != observed:
         raise ValueError("缺少决策时点对应的 MU 收盘行情")
     price = float(latest["Close"])
@@ -128,14 +123,14 @@ def step(ctx, state):
         anchor = old.get("anchor")
         allocation = old.get("allocation")
         entry_day = active.entry_interval.start.astimezone(ZoneInfo("America/New_York")).date()
-        mu_daily = bars(ctx, "mu_daily", first, previous_day, 65)
-        days = _daily_days((mu_daily,))
+        daily_window = StepDataWindow("mu_daily", first, previous_day)
+        days = ctx.dfls.feature(_daily_days, (daily_window,), rows=65)
         held = len(days) - bisect_left(days, entry_day)
         recovered = price >= anchor
         old_high = float(old.get("high_water"))
         high_water = old_high if policy == "daily_close" and slot != 0 else max(old_high, price)
         entry_atr = float(old.get("entry_atr"))
-        risk_atr = _daily_atr((mu_daily,)) if policy == "rolling_atr" else entry_atr
+        risk_atr = ctx.dfls.feature(_daily_atr, (daily_window,), rows=65) if policy == "rolling_atr" else entry_atr
         trail_price = high_water - p["trail_atr"] * risk_atr
         touched = price <= trail_price
         breach_count = int(old.get("breach_count")) + 1 if touched else 0
@@ -170,16 +165,17 @@ def step(ctx, state):
             entry_atr=entry_atr, risk_atr=risk_atr, trail_price=trail_price, stopped=stopped,
             touched=touched, exit_policy=policy, risk_fraction=risk_fraction, breach_count=breach_count)
     elif slot == 1:
-        mu_daily = bars(ctx, "mu_daily", first, previous_day, 65)
-        sector_daily = bars(ctx, "soxx_daily", first, previous_day, 65)
-        common, anchor, down2, relative63, prior_participation, signal_day = _entry_daily(
-            (mu_daily, sector_daily), p["down_days"], p["participation_days"])
+        daily_window = StepDataWindow("mu_daily", first, previous_day)
+        sector_window = StepDataWindow("soxx_daily", first, previous_day)
+        common, anchor, down2, relative63, prior_participation, signal_day = ctx.dfls.feature(
+            _entry_daily, (daily_window, sector_window), rows=65,
+            parameters=(p["down_days"], p["participation_days"]))
         if signal_day >= ctx.session.session_date:
             raise ValueError("Prior completed daily signal required")
         opening = latest
         recovery = bool(opening["Close"] > opening["Open"])
         enter = down2 and price < anchor and (not p["require_sector"] or common <= 0) and (not p["confirm"] or recovery)
-        industry = bars(ctx, "soxx_intraday", day, day)[-1]
+        industry = last_bar(ctx, "soxx_intraday", day)
         if industry["Date"] != opening["Date"] or industry["AvailableDate"] > ctx.point.decision_at:
             raise ValueError("Contemporaneous completed industry opening bar required")
         sector_return = float(industry["Close"] / industry["Open"] - 1)
@@ -190,8 +186,9 @@ def step(ctx, state):
         allocation = 1.0 if long_strong else p["weak_fraction"]
         if p["risk_basis"] == "joint":
             allocation *= 1.0 if strong else .5
-        volume_history = bars(ctx, "mu_intraday", previous_day - timedelta(days=15), previous_day)
-        opening_scale = _opening_volume((volume_history,), ctx.session.session_date, p["participation_days"])
+        volume_window = StepDataWindow("mu_intraday", previous_day - timedelta(days=15), previous_day)
+        opening_scale = ctx.dfls.feature(_opening_volume, (volume_window,),
+            parameters=(ctx.session.session_date, p["participation_days"]))
         participation = float(opening["Volume"] / opening_scale)
         if participation_policy == "hard":
             opening_factor = 1.0 if participation >= p["participation_threshold"] else p["quiet_fraction"]
@@ -213,7 +210,7 @@ def step(ctx, state):
             raise ValueError("Unknown participation combination")
         allocation *= participation_factor
         enter = enter and allocation > 0
-        entry_atr = _daily_atr((mu_daily,))
+        entry_atr = ctx.dfls.feature(_daily_atr, (daily_window,), rows=65)
         target = allocation if enter else 0.0
         values = StateRecord((("anchor", anchor), ("allocation", allocation), ("exiting", False),
             ("high_water", price), ("entry_atr", entry_atr), ("risk_fraction", 1.0), ("breach_count", 0))) if enter else None
