@@ -11,24 +11,55 @@
 
 每个 `StepDataInput` 指定逻辑名、DFLS 产品、标的、频率、最长日历跨度和
 `ObservationAvailability`（时区、可用时刻、日期偏移）。美股等类型化 `Dataset.EQUITY_BARS`
-还要指定 `InstrumentId` 和 `SourceRef`。在策略内按分支取当轮信号所需的最小窗口：
-
-```python
-from strategy_runtime import StepDataWindow
-
-# ctx 由 TDR 或 PTE 通过 SRT 提供
-prices = ctx.dfls.fetch(StepDataWindow("mu_daily", first_day, last_day))
-```
-
-`first_day` 和 `last_day` 是含端点的市场本地日期。按交易日确定实际样本数，且截止日受
-`ctx.point.observed_through` 限制。SRT 按数据时间和可用时间裁剪可见行；类型化 30 分钟行情的
-当日请求同时绑定最后完结时刻。取数回执保存请求窗口、准备引用和可见数据指纹。预热不足或数据
-不可用时明确处理，信号年龄、上一目标等跨轮信息优先存入声明的状态。参见
-[DFLS 的 V5 数据读取规则](../dataflows/README.md#v5-策略逐轮取数)。
+还要指定 `InstrumentId` 和 `SourceRef`。`StepDataWindow` 的起止日期为含端点的市场本地日期，
+截止日受 `ctx.point.observed_through` 限制。SRT 根据数据时间和可用时间选择可见行。
+类型化 30 分钟行情的当日请求同时绑定最后完结时刻。信号年龄、上一目标等跨轮信息存入声明的状态。
+参见 [DFLS 的 V5 数据读取规则](../dataflows/README.md#v5-策略逐轮取数)。
 
 `SignalExplanationSnapshot` 由策略生成。把直接决定结果的条件及数值放在第一条
 `basis` 中，供嵌入图展示；`explanation` 写完整依据，`next_watch` 写下一时点关注项。
 区分策略判断、目标比例、委托计划和确认成交。
+
+### 行情读取与特征复用
+
+在各决策分支请求所需的最小窗口，按用途选择接口。
+
+| 策略需要 | 接口 |
+| --- | --- |
+| 最新一条可见记录 | `ctx.dfls.last(window)` 返回字典。要求精确匹配某根 K 线时，核对返回的 `Date`。 |
+| 从一个或多个可见窗口计算可复用的纯行情特征 | `ctx.dfls.feature(function, windows, rows=…, parameters=…)` 返回计算结果。 |
+| 整个可见窗口的 DataFrame，例如调用需要表结构的模型或向量计算 | `ctx.dfls.fetch(window)` 返回可独立修改的 DataFrame。 |
+
+例如，下列辅助函数读取最新盘中价格，并计算最近 20 根已完成日线的平均收盘价。
+策略定义预先声明 `mu_intraday` 和 `mu_daily`。`observed_day` 为 `observed_through`
+对应的市场本地日期。
+
+```python
+from strategy_runtime import StepDataWindow
+
+
+def mean_close(windows):
+    closes = tuple(row["Close"] for row in windows[0])
+    return float(sum(closes) / len(closes))
+
+
+def read_prices(ctx, observed_day, history_start, prior_day):
+    latest = ctx.dfls.last(StepDataWindow("mu_intraday", observed_day, observed_day))
+    if latest["Date"] != ctx.point.observed_through:
+        raise ValueError("缺少决策时点对应的已完结行情")
+    daily = StepDataWindow("mu_daily", history_start, prior_day)
+    mean = ctx.dfls.feature(mean_close, (daily,), rows=20)
+    return float(latest["Close"]), mean
+```
+
+`feature()` 调用策略源码中的顶层确定性函数。函数只依赖按请求顺序传入的记录窗口和显式
+`parameters`，账户、持仓和策略状态由 `step()` 处理。`rows` 指定每个窗口所需的末尾记录数。
+省略时使用窗口内全部可见记录。预热不足或没有可见数据时读取失败。参数为不可变标量或由其组成的
+元组，返回值为不可变标量或最多包含 256 个标量的扁平元组，浮点数须为有限值。
+
+同一策略加载作用域内，SRT 按函数、准备引用、可见数据指纹、`rows` 和参数复用结果。
+三个接口均执行当轮的授权和时点检查，回执均记录完整请求窗口、准备引用和可见数据指纹。
+性能验证覆盖最大声明窗口和主要决策分支，计量方法见 [TDR 策略 CPU 与回放墙钟验收](../../src/czsc_trader/README.md#策略性能验收)。
 
 ### 策略侧执行说明
 
@@ -57,7 +88,7 @@ prices = ctx.dfls.fetch(StepDataWindow("mu_daily", first_day, last_day))
 ## V4 数据表观察与目标仓位
 
 本节及后文的 V4 数据表、辅助窗口和批量入口说明保留供旧证据审阅。当前策略的行情与特征取数使用
-`step_data_inputs` 和 `ctx.dfls.fetch()`。
+`step_data_inputs` 和 `ctx.dfls`。
 
 `EquityStrategyDefinition.observation_inputs` 声明 `DatasetObservationInput`，用于现有 DFLS 周线、
 指数、成分权重、资金流、宏观、ETF份额及冻结种子产品。它与 `auxiliary_inputs` 行情及
