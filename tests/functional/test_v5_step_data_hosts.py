@@ -22,7 +22,7 @@ from strategy_runtime import (AccountPolicy, CashAvailabilityPolicy, CnEquitySpe
 from strategy_runtime.step_data import StepData
 
 
-def test_step_reads_use_isolated_research_and_account_spaces(tmp_path):
+def test_step_reads_use_isolated_research_and_account_spaces(tmp_path, monkeypatch):
     day = date(2026, 11, 27)
     earlier = date(2026, 11, 25)
     first_bar_end = datetime(2026, 11, 27, 15, tzinfo=timezone.utc)
@@ -100,7 +100,19 @@ def test_step_reads_use_isolated_research_and_account_spaces(tmp_path):
         data.close()
         return receipts
 
-    historical = run(pinned_step_data(study, prepared.reference, grants))
+    fetch_prepared = study._fetch_prepared
+    stock_reads = []
+
+    def count_stock_reads(request, *args):
+        if request.symbol == stock.symbol:
+            stock_reads.append(request)
+        return fetch_prepared(request, *args)
+
+    monkeypatch.setattr(study, "_fetch_prepared", count_stock_reads)
+    offline = pinned_step_data(study, prepared.reference, grants)
+    historical = run(offline)
+    assert run(offline) == historical
+    assert len(stock_reads) == 1
     online = run(EquityRuntimeAdviceClient._step_loader(client, 'account', candidate, None, None))
     replayed = run(EquityRuntimeAdviceClient._step_loader(client, 'account', candidate,
         tuple(row.to_dict() for row in online), None))

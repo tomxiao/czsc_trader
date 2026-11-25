@@ -9,6 +9,7 @@ from contextlib import closing
 from concurrent.futures import CancelledError
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
 from hashlib import sha256
 import inspect
 import json
@@ -252,13 +253,29 @@ class _ReplayAccountRequest:
 
 def pinned_step_data(dataflows, reference, windows):
     """A research worker can only read its task's fixed assets and grants."""
+    return _step_data_loader(dataflows.prepared_reader(reference), reference, windows)
+
+
+def _step_data_loader(fetch, reference, windows):
     grants = {window.name: window for window in windows}
     def load(window, request):
         allowed = grants.get(window.name)
         if allowed is None or not allowed.start <= window.start <= window.end <= allowed.end:
             raise ValueError('strategy data request exceeds the authorized research window')
-        return reference, dataflows.fetch(request, prepared=reference)
+        return reference, fetch(request)
     return load
+
+
+def _open_step_reader(space, reference):
+    dataflows = Dataflows(base_dir=space.base_dir, space=space.space, providers=ProviderConfig(bindings={}))
+    if dataflows.binding != space:
+        raise ValueError('research worker reopened a different DFLS space')
+    return dataflows.prepared_reader(reference)
+
+
+# Transported tasks run in the session's spawned pool. Each worker retains only
+# its latest preparation, even when consecutive accounts share no transport block.
+_worker_step_reader = lru_cache(maxsize=1)(_open_step_reader)
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,7 +287,8 @@ class _AccountOutputContext:
     constraints: tuple
 
 
-def _compute_account(replay, candidate, request, owner, execution_bars, output):
+def _compute_account(replay, candidate, request, owner, execution_bars, output, *,
+                     open_step_reader=_open_step_reader):
     """Execute the authoritative account once; publication stays caller-owned."""
     from czsc_trader.application.account_replay import run_replay
     from czsc_trader.application.ec_boundary import execution_spec
@@ -281,11 +299,8 @@ def _compute_account(replay, candidate, request, owner, execution_bars, output):
         price_basis="HFQ", execution_bars=execution_bars)
     load = None
     if request.space is not None:
-        dataflows = Dataflows(base_dir=request.space.base_dir, space=request.space.space,
-                              providers=ProviderConfig(bindings={}))
-        if dataflows.binding != request.space:
-            raise ValueError('research worker reopened a different DFLS space')
-        load = pinned_step_data(dataflows, request.step_data_reference, request.step_data_windows)
+        fetch = open_step_reader(request.space, request.step_data_reference)
+        load = _step_data_loader(fetch, request.step_data_reference, request.step_data_windows)
     try:
         outcome = run_replay(replay, candidate, executor, start=request.window.start,
             end=request.window.end, fee_rate=request.fee_rate, owner=owner, constraints=output.constraints,
@@ -333,7 +348,8 @@ def _compute_transported_account(shared, candidate, request, owner, input_sha256
     replay, quotes, bars, execution_bars, constraints = (
         read_account_input(shared) if type(shared) is AccountInputRef else shared)
     output = _AccountOutputContext(input_sha256, owner_content, bars, execution_bars, constraints)
-    return _compute_account(replay, candidate, request, owner, quotes, output)
+    return _compute_account(replay, candidate, request, owner, quotes, output,
+                            open_step_reader=_worker_step_reader)
 
 
 def _transport_tasks(tasks, execution):
@@ -494,6 +510,11 @@ def evaluate_many_equity(access, requests, *, execution):
                 operation = _compute_transported_account
     def compute(batch, phase=ExecutionPhase.COMPUTE):
         # Qualification retains the first account's ordinary result.
+        if operation is _compute_transported_account:
+            # Dispatch long windows early to avoid keeping one worker busy at the
+            # tail. The public results are still assembled in request order.
+            batch = sorted(batch, key=lambda task: (
+                task[1][2].window.end - task[1][2].window.start), reverse=True)
         with closing(execution.executor.run(operation, iter(batch), phase=phase, total=len(batch))) as values:
             for key, value, error in values:
                 if error is not None:
@@ -564,7 +585,9 @@ def _qualify_performance(tasks, task_meta, compute, accounts, failures, qualifie
     remaining, benchmarks = [], set()
     for key, group in groups.items():
         if group in qualified:
-            benchmarks.add(task_meta[key][0].benchmark_identity.sha256)
+            identity = task_meta[key][0].benchmark_identity
+            if identity is not None:
+                benchmarks.add(identity.sha256)
         elif key not in failures:
             pilot_key = pilots[group][0]
             cause = failures[pilot_key]

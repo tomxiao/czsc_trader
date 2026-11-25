@@ -95,12 +95,12 @@ def test_TDR_16_shared_workers_match_serial_and_reuse_across_batches(tmp_path):
 
 def test_TDR_16_core_selection_respects_process_mask_and_rejects_incomplete_topology():
     allowed = {1, 2, 3, 7}
-    groups = ((0, 1), (2, 3), (4, 5), (6, 7))
-    assert _select_slots(allowed, groups) == (1, 2, 7)
+    groups = (((0, 1), 0), ((2, 3), 0), ((4, 5), 2), ((6, 7), 1))
+    assert _select_slots(allowed, groups) == (7, 1, 2)
     with pytest.raises(RuntimeError, match='does not cover'):
         _select_slots(allowed, groups[:-1])
     with pytest.raises(RuntimeError, match='overlapping'):
-        _select_slots(allowed, groups + ((1, 8),))
+        _select_slots(allowed, groups + (((1, 8), 0),))
     with pytest.raises(ValueError, match='one native thread'):
         replay_resources(ExecutionResources(1, 2))
 

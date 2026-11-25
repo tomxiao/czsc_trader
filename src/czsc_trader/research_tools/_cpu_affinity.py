@@ -1,4 +1,4 @@
-"""Physical-core selection and worker affinity for V4 research replay."""
+"""Physical-core selection and worker affinity for research replay."""
 
 import os
 from pathlib import Path
@@ -10,16 +10,16 @@ from strategy_runtime.resources import ExecutionResources
 def _select_slots(allowed, sibling_groups):
     remaining = set(allowed)
     slots = []
-    for group in sibling_groups:
+    for group, performance_class in sibling_groups:
         eligible = allowed.intersection(group)
         if eligible:
             if not eligible <= remaining:
                 raise RuntimeError("physical CPU topology contains overlapping cores")
-            slots.append(min(eligible))
+            slots.append((-performance_class, min(eligible)))
             remaining.difference_update(eligible)
     if not slots or remaining:
         raise RuntimeError("physical CPU topology does not cover the process affinity mask")
-    return tuple(sorted(slots))
+    return tuple(cpu for _, cpu in sorted(slots))
 
 
 def _cpu_ids(mask):
@@ -82,7 +82,8 @@ def _windows_cores(kernel):
         mask, group = unpack_from("<QH", buffer, offset + 32)
         if group_count != 1 or group != 0 or not mask:
             raise RuntimeError("invalid Windows physical-core mask")
-        yield _cpu_ids(mask)
+        # Windows reports larger EfficiencyClass values for faster physical cores.
+        yield _cpu_ids(mask), buffer[offset + 9][0]
         offset += length
 
 
@@ -100,7 +101,7 @@ def _linux_cores(allowed):
         if cpu not in siblings:
             raise RuntimeError(f"Linux physical-core topology is missing CPU {cpu}")
         seen.update(siblings)
-        yield siblings
+        yield siblings, 0
 
 
 def replay_resources(requested: ExecutionResources | None) -> tuple[ExecutionResources, tuple[int, ...]]:
@@ -108,7 +109,7 @@ def replay_resources(requested: ExecutionResources | None) -> tuple[ExecutionRes
         if type(requested) is not ExecutionResources:
             raise TypeError("evaluation requires ExecutionResources")
         if requested.native_threads_per_worker != 1:
-            raise ValueError("V4 replay requires one native thread per worker")
+            raise ValueError("research replay requires one native thread per worker")
         if requested.max_workers == 1:
             return requested, ()
 
@@ -122,12 +123,12 @@ def replay_resources(requested: ExecutionResources | None) -> tuple[ExecutionRes
         else:
             raise RuntimeError(f"unsupported platform {sys.platform}")
     except (OSError, ValueError, RuntimeError) as exc:
-        raise RuntimeError(f"cannot resolve V4 replay physical cores: {exc}") from exc
+        raise RuntimeError(f"cannot resolve research replay physical cores: {exc}") from exc
 
     if requested is not None:
         slots = slots[:requested.max_workers]
     if sys.platform == "win32" and len(slots) > 61:
-        raise RuntimeError("V4 replay exceeds the Windows process pool limit of 61 workers")
+        raise RuntimeError("research replay exceeds the Windows process pool limit of 61 workers")
     return ExecutionResources(len(slots), 1, requested.random_seed if requested is not None else 0), slots
 
 

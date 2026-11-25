@@ -27,8 +27,14 @@ def _initialize_replay_worker(slots, pids, claim_lock):
         bind_worker(cpu)
     except (OSError, RuntimeError) as exc:
         # Surface the actual setup failure via the normal task outcome channel.
-        _worker_binding_error = f"cannot bind V4 replay worker to logical CPU {cpu}: {exc}"
+        _worker_binding_error = f"cannot bind replay worker to logical CPU {cpu}: {exc}"
     else:
+        # Existing native pools are scoped by _timed_task. Libraries first
+        # imported by a strategy also need a limit before they initialize.
+        os.environ.update(dict.fromkeys((
+            "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+            "BLIS_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+        ), "1"))
         pids[index] = os.getpid()
 
 

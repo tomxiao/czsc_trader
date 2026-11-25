@@ -89,14 +89,19 @@ def test_TDR_02_C06_invalid_resources_reject_before_computation(kwargs):
         ExecutionResources(**kwargs)
 
 
-@pytest.mark.parametrize('call_limit, rate_limit, success', [(0.0001, 5, False), (0.5, 0.1, False), (0.5, 5, True)])
-def test_TDR_07_strategy_budget_qualifies_first_account_before_batch(tmp_path, monkeypatch, call_limit, rate_limit, success):
+@pytest.mark.parametrize('call_limit, rate_limit, success, benchmark', [
+    (0.0001, 5, False, True), (0.5, 0.1, False, True), (0.5, 5, True, True), (0.5, 5, True, False),
+])
+def test_TDR_07_strategy_budget_qualifies_first_account_before_batch(
+        tmp_path, monkeypatch, call_limit, rate_limit, success, benchmark):
     from strategy_runtime import strategy_performance
 
     clock = count(step=1_000_000)
     monkeypatch.setattr(strategy_performance, 'thread_time_ns', lambda: next(clock))
     context, request, _, _ = setup_account_research(tmp_path)
     context.evaluation.resources = ExecutionResources(1)
+    if not benchmark:
+        request = replace(request, benchmark=None)
     neighbor = replace(request, candidate=replace(request.candidate, candidate_id='C0002'))
     budget = StrategyPerformanceBudget(max_call_seconds=call_limit, max_seconds_per_1000_calls=rate_limit)
     with ResearchExecutionSession(context, experiment=request.experiment, performance_budget=budget) as execution:
@@ -111,9 +116,9 @@ def test_TDR_07_strategy_budget_qualifies_first_account_before_batch(tmp_path, m
             assert execution.equity_statistics.benchmark_runs == 0
             return
         assert all(result.status is EvaluationStatus.SUCCEEDED for result in results)
-        assert execution.stats.submitted == 3
+        assert execution.stats.submitted == 2 + benchmark
         assert execution.equity_statistics.candidate_runs == 2
-        assert execution.equity_statistics.benchmark_runs == 1
+        assert execution.equity_statistics.benchmark_runs == benchmark
         profiles = [item.strategy_performance for item in execution.equity_statistics.account_timings if item.kind == 'CANDIDATE']
         assert len(profiles) == 2
         assert all(0 < profile.prefix_calls < profile.calls for profile in profiles)

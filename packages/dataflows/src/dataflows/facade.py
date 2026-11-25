@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import pickle
 import re
 from copy import deepcopy
 from dataclasses import fields, is_dataclass, replace
 from collections.abc import Callable, Mapping
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -1400,12 +1402,51 @@ class Dataflows:
             seen.setdefault(key, []).append(current)
 
     def fetch(self, request: DataRequest, *, prepared: PreparedDataRef) -> DataResult:
+        return self._fetch_prepared(request, prepared, self._store.load_preparation, self._store.read)
+
+    def prepared_reader(self, prepared: PreparedDataRef) -> Callable[[DataRequest], DataResult]:
+        """Read one pinned preparation repeatedly within a host-owned replay scope."""
+        if not isinstance(prepared, PreparedDataRef):
+            raise TypeError("prepared must be PreparedDataRef")
+        load_preparation = lru_cache(maxsize=1)(self._store.load_preparation)
+        last_daily = None
+
+        @lru_cache(maxsize=8)
+        def open_asset(asset_id):
+            stored = self._store.read(asset_id)
+            return stored, pickle.dumps(dict(stored.identity.metadata), protocol=5)
+
+        def read_asset(asset_id):
+            stored, lineage = open_asset(asset_id)
+            # Rebuild nested lineage for each caller without re-decoding the table.
+            return replace(stored, identity=replace(stored.identity, metadata=pickle.loads(lineage)))
+
+        def fetch(request: DataRequest) -> DataResult:
+            nonlocal last_daily
+            if not isinstance(request, DataRequest):
+                raise TypeError("request must be DataRequest")
+            daily = request.dataset is Dataset.EQUITY_BARS and request.frequency == "daily"
+            cached = last_daily
+            if daily and cached is not None and request == cached[0]:
+                _, result, lineage = cached
+                return replace(result, dataframe=result.dataframe.copy(deep=True),
+                               identity=replace(result.identity, metadata=pickle.loads(lineage)))
+            result = self._fetch_prepared(request, prepared, load_preparation, read_asset)
+            if daily and result.ready:
+                # Exact daily requests often repeat throughout a holding session.
+                last_daily = (request, replace(result, dataframe=result.dataframe.copy(deep=True)),
+                              pickle.dumps(dict(result.identity.metadata), protocol=5))
+            return result
+
+        return fetch
+
+    def _fetch_prepared(self, request, prepared, load_preparation, read_asset) -> DataResult:
         if not isinstance(request, DataRequest):
             raise TypeError("request must be DataRequest")
         if not isinstance(prepared, PreparedDataRef):
             raise TypeError("prepared must be PreparedDataRef")
         try:
-            entries = self._store.load_preparation(prepared)
+            entries = load_preparation(prepared)
             record = _request_record(request)
             matching = [entry for entry in entries
                         if _selection_contains(entry["request"], record)
@@ -1419,7 +1460,7 @@ class Dataflows:
             results = []
             winning_attrs = None
             for asset_id in sorted({entry["asset_id"] for entry in matching}):
-                stored = self._store.read(asset_id)
+                stored = read_asset(asset_id)
                 self._require_contract_version(stored.identity.metadata.get("data_contract_version"), location="asset")
                 numerical = pd.DataFrame(stored.dataframe, copy=False)
                 dates = pd.to_datetime(numerical["Date"], errors="raise")

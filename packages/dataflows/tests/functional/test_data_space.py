@@ -104,6 +104,40 @@ def test_DFLS_06_C01_refresh_keeps_old_reference_and_reopen_reuses_assets(tmp_pa
                        flows.fetch(_request(), prepared=refreshed.reference).dataframe)
 
 
+def test_prepared_reader_reuses_verified_inputs_and_returns_independent_slices(tmp_path, monkeypatch):
+    flows = _flows(tmp_path, lambda request: (_frame(), {"vendor": "synthetic", "source_info": {"tag": "original"}}))
+    request = _request()
+    prepared = flows.prepare((request,), policy=PreparePolicy.REUSE).reference
+    expected = flows.fetch(request, prepared=prepared)
+    calls = []
+
+    def count(name):
+        original = getattr(flows._store, name)
+
+        def wrapper(*args):
+            calls.append(name)
+            return original(*args)
+
+        monkeypatch.setattr(flows._store, name, wrapper)
+
+    count("load_preparation")
+    count("read")
+    read = flows.prepared_reader(prepared)
+    first = read(request)
+    first.dataframe.loc[0, "Close"] = -1.
+    first.dataframe.attrs.clear()
+    first.identity.metadata["source_info"]["tag"] = "mutated"
+    second = read(request)
+    assert second.identity == expected.identity and second.prepared == prepared
+    assert_frame_equal(second.dataframe, expected.dataframe)
+    assert second.dataframe.attrs == expected.dataframe.attrs
+    outside = read(replace(request, start="2026-09-13"))
+    assert outside.error.code == "REQUEST_NOT_PREPARED"
+    assert calls == ["load_preparation", "read"]
+    assert flows.prepared_reader(prepared)(request).ready
+    assert calls == ["load_preparation", "read"] * 2
+
+
 def test_DFLS_06_C03_partial_prepare_preserves_success_for_retry_without_batch_reference(tmp_path):
     calls = []
     failing = True
