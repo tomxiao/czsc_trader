@@ -202,9 +202,8 @@ with ResearchExecutionSession(research, experiment=experiment) as execution:
 
 ### 资源与显式恢复
 
-账户回放由会话自动安排并发，RSCH 直接调用 `prepare` 和 `evaluate_many`。
+RSCH 在同一会话内调用 `prepare` 和 `evaluate_many`，按[账户回放并发与资源限额](#account-replay-concurrency)创建上下文。
 准备、共享基准、账户计算和发布采用同一会话生命周期。工作进程按需启动并跨批复用。
-已有脚本可移除手工指定的回放进程数和外层账户进程池，调度规则见[下文](#一次准备共享基准与可审计事实)。
 同批重复使用的只读账户输入在父进程编码一次，通过会话持有的共享内存传递引用；工作进程首次读取后有界复用，
 候选参数和账户状态分别传递。每批最多共享八组输入，单次输入直接随任务传递；进程池关闭后释放共享块。
 共享内存仅用于当前本机执行的内部二进制传输，不是可恢复检查点或外部数据入口。
@@ -216,9 +215,8 @@ pandas、NumPy等负责批量数据处理。研究员选择方法并控制计算
 ### Optuna 与 TDR 联合搜索
 
 本机单协调进程持有 Optuna Study，默认使用 `InMemoryStorage` 和 `ask()` / `tell()`。
-同一 `ResearchExecutionSession` 负责全部账户回放，自动按调用进程可用的物理核安排工作进程，每进程一个原生计算线程。
-资源预算更低时用 `ExecutionResources` 限制上限。直接批量调用 `evaluate_many()` 即可，Optuna 无需设置 `n_jobs` 或再开账户进程池。
-首次回放后，从 `execution.stats` 读取 `worker_limit`、`native_threads_per_worker` 和 `worker_bindings`。
+同一 `ResearchExecutionSession` 负责全部账户回放。按[账户回放并发与资源限额](#account-replay-concurrency)创建上下文，
+直接批量调用 `evaluate_many()`。Optuna 无需设置 `n_jobs` 或再开账户进程池。
 确需多个进程共同读写一个 Study 时，再按部署范围评估 `JournalStorage` 或 `RDBStorage`。
 
 每批提议数由 RSCH 按实际资源上限、内存、剩余预算和反馈频率设定。可用八核且预算允许时，一批八个独立账户可并发回放。
@@ -996,16 +994,24 @@ V5 必须显式声明 `execution_policy`。`TARGET_POSITION` 声明仓位资金�
 `worker_seconds`只统计工作进程任务耗时；阶段计时可嵌套，不能直接相加。合成基准见
 [回放基准](../../scripts/benchmarks/README.md)，不能由接口成功推导任意策略秒级。
 
-`ResearchExecutionSession` 在首次实际回放时识别调用进程可用的物理核。每个物理核选一个允许使用的逻辑 CPU，
-每个工作进程绑定其中一个，计算时原生线程池限制为单线程。可用 8 个物理核时，会话最多并发执行 8 个账户任务，
-任务较少时按需启动。会话复用一个 `spawn` 进程池并有界提交。RSCH 可按证据交付、检查点或内存需求分批，
-同一会话的行情和买持基准可以跨批复用。
+<a id="account-replay-concurrency"></a>
+
+**账户回放默认自动分配进程。** 调用 `create_research_context(...)` 时省略 `resources` 或传入 `None`。
+`ResearchExecutionSession` 在首次实际回放时识别调用进程可用的物理核，每个物理核选一个允许使用的逻辑 CPU，
+每个工作进程绑定其中一个，原生计算线程固定为 1。可用 8 个物理核时，同一会话最多并发执行 8 个账户任务，
+并按任务量启动进程。
+
+任务另有资源限额时，显式传 `resources=ExecutionResources(max_workers=4)` 等配置作为上限，实际并发仍受可用物理核数约束。
+通用 `ExecutionResources()` 的默认预算是本机逻辑 CPU 数的 75% 向下取整，至少为 1。账户回放的自动模式由 `resources=None` 触发。
+显式 `max_workers=1` 用于进程内串行测量。
+
+会话复用一个 `spawn` 进程池并有界提交。调用方可按检查点、证据交付或内存需求确定每批任务数，批内任务数可以超过进程上限。
+同一会话的行情与同口径买持基准可以跨批复用。
 
 首次实际回放后，`execution.stats.worker_limit` 和 `native_threads_per_worker` 给出已解析的资源上限，
 `peak_in_flight` 记录峰值在途任务数（含已提交待执行的任务），`worker_bindings` 记录成功绑定的 `(PID, 逻辑 CPU)`。
 自动绑核支持具有单个处理器组的 64 位 Windows（进程池上限为 61）和可读取 CPU 拓扑的 Linux。
-拓扑识别失败会报错，绑核失败会作为相应账户任务的失败原因返回。已有显式 `ExecutionResources` 的调用仍可限制上限，
-并受可用物理核数量约束。显式 `max_workers=1` 保留进程内串行测量能力。V5 的原生线程池上限固定为 1。
+拓扑识别失败会报错，绑核失败会作为相应账户任务的失败原因返回。
 
 同一次`evaluate_many`内相同完整请求只计算一次；再次显式调用仍属于新执行，免计算恢复须使用
 明确检查点或直接复用已有结果。会话通过弱引用登记句柄及结果，调用方释放后不再强制保留其原账。
