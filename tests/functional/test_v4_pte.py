@@ -135,6 +135,12 @@ def test_daily_target_next_pte_plan_uses_confirmed_fill_result(tmp_path, partial
     from strategy_runtime import ExecutionPolicy
 
     context, request, products, store, permit, channel = native_account(tmp_path, MarketId.US)
+    request = replace_strategy(request, """from strategy_runtime import AccountDecision, AccountStepResult, StateRecord
+def step(ctx, state):
+    decision = AccountDecision.from_facts(1.0, 'hold', facts={'actual_weight': ctx.account.actual_weight},
+                                          next_watch='next session')
+    return AccountStepResult(decision, account=state.account, cycle_values=StateRecord())
+""")
     policy = ExecutionPolicy('TARGET_POSITION', {'execution_trigger': DAILY_TARGET_TRIGGER})
     request = replace(request, candidate=replace(request.candidate,
         definition=replace(request.candidate.definition, execution_policy=policy)))
@@ -169,6 +175,10 @@ def test_daily_target_next_pte_plan_uses_confirmed_fill_result(tmp_path, partial
                 """)
         store = PaperStore(path, inspection_permit=execution_permit(permit))
         following = prepared_at(context, request, products, 1)
+        assert float(following.execution_reference.price) != following.history.Close.iloc[-1]
+        confirmed = store.virtual_account('native')
+        market_value = filled * following.execution_reference.price
+        equity = sum(Decimal(confirmed[key]) for key in ('cash', 'frozen_cash', 'receivable')) + market_value
         previous = store.previous_daily_execution('native', previous_session=following.available_through)
         assert previous.outcome is (DailyExecutionOutcome.PARTIAL_FILL if filled else DailyExecutionOutcome.ZERO_FILL)
         AccountEngine(store, EquityAdviceClient(store), now=lambda: following.interval.start).refresh_account(
@@ -176,6 +186,8 @@ def test_daily_target_next_pte_plan_uses_confirmed_fill_result(tmp_path, partial
         payload = store.adopted_decision('native')['payload']
         assert payload['strategy_output']['execution_plan']['execution_trigger'] == (
             'UNCHANGED_TARGET' if filled else 'PREVIOUS_ZERO_FILL')
+        basis, = payload['strategy_output']['explanation']['basis']
+        assert basis['key'] == 'actual_weight' and float(basis['text']) == float(market_value / equity)
         assert bool(payload['orders']) == (not partially_filled)
         assert store.virtual_account('native')['quantity'] == filled
     finally:

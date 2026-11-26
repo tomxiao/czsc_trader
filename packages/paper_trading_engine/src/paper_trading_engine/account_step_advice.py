@@ -55,7 +55,7 @@ def account_decision(store, prepared, account, actual_quantity, available_cash, 
     trigger = definition.execution_policy.settings.get('execution_trigger')
     point = prepared.as_of if trigger == INTERVAL_TARGET_TRIGGER else prepared.interval.start
     snapshot = strategy_account_snapshot(account, document, rules, point,
-        Decimal(str(available_cash)), candidate.instrument)
+        Decimal(str(available_cash)), candidate.instrument, valuation_price=prepared.execution_reference.price)
     if snapshot.quantity != actual_quantity:
         raise ValueError("strategy request quantity differs from confirmed channel account")
     engine = AccountDecisionEngine(candidate, prepared.v4_replay, step_data_load=prepared.step_data_load,

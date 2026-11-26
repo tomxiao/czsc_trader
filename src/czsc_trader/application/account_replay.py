@@ -89,7 +89,8 @@ def run_replay(prepared, candidate, executor, *, constraints, start, end, fee_ra
                         raise ValueError('completed decision input unavailable at submission start')
                 observation = engine.observation(interval, decision_at=decision_at)
                 channel.advance(decision_at)
-                snapshot = channel.snapshot(owner, at=decision_at, observed_through=observation[0].observed_through)
+                snapshot = channel.snapshot(owner, at=decision_at, observed_through=observation[0].observed_through,
+                    valuation_price=observation[1])
                 # A completed interval already supplied the confirmed strategy
                 # state for the next decision. Moving the clock and taking a
                 # snapshot can settle cash but leave that strategy state intact.

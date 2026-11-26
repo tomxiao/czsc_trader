@@ -16,7 +16,7 @@ from ..instruments import InstrumentId, TimeInterval, MarketId
 from ..session_contracts import OrderSide, OrderType
 from ..policy import CashAvailabilityPolicy
 from ..identity import equity_hash
-from ..contracts import AccountExecutionPlan, AccountSnapshot, ReplayPoint
+from ..contracts import AccountExecutionPlan, AccountSnapshot, ReplayPoint, account_valuation
 
 from .accounting import _post_confirmed_fill
 from .equity import (_EquityAccount, _timestamp, _bar_identity_value, _SESSION_ZONES,
@@ -209,7 +209,7 @@ class PortfolioHistoricalExecutor(_EquityAccount):
     def _sellable(self, stamp):
         return self.quantity - sum(quantity for unlock, quantity in self._buy_locks if unlock > stamp)
 
-    def account_snapshot(self, point, instrument):
+    def account_snapshot(self, point, instrument, *, valuation_price: float | Decimal):
         if type(point) is not ReplayPoint or type(instrument) is not InstrumentId:
             raise TypeError('account snapshot requires typed point and instrument')
         self.spec.require_instrument(instrument)
@@ -217,9 +217,11 @@ class PortfolioHistoricalExecutor(_EquityAccount):
             raise ValueError("account snapshot instrument changed")
         self._instrument = instrument
         self.snapshot_at(point.observed_through, point.decision_at)
+        _, weight = account_valuation(quantity=self.quantity, cash=self.cash,
+            receivable=self.receivable, valuation_price=valuation_price)
         return AccountSnapshot(instrument, self.spec.account.currency, point.decision_at,
             self.revision, self.cash, self.cash, self.receivable, self.quantity,
-            max(0, self._sellable(point.decision_at)))
+            max(0, self._sellable(point.decision_at)), weight)
 
     def recognized_events_since(self, cursor, through):
         """Return only recognized journal facts visible at the supplied clock.

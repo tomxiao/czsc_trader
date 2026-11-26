@@ -93,7 +93,7 @@ def strategy_snapshot(value, instrument):
     if type(value) is not ec.AccountSnapshot:
         raise TypeError('strategy projection requires an execution account snapshot')
     return AccountSnapshot(instrument, value.currency, value.as_of, value.revision,
-        value.cash, value.available_cash, value.receivable, value.quantity, value.sellable_quantity)
+        value.cash, value.available_cash, value.receivable, value.quantity, value.sellable_quantity, value.actual_weight)
 
 
 def strategy_position(value):

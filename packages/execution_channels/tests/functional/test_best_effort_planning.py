@@ -3,7 +3,7 @@ from decimal import Decimal
 
 import pytest
 
-from execution_channels.contracts import AccountSnapshot, SellRemainderPolicy
+from execution_channels.contracts import account_valuation, AccountSnapshot, SellRemainderPolicy
 from execution_channels.daily_execution import DAILY_TARGET_TRIGGER, DailyExecutionOutcome, PreviousDailyExecution
 from execution_channels.instruments import MarketId
 from execution_channels.planning import plan_account_decision
@@ -18,8 +18,9 @@ def plan(market, *, cash=10000., available=None, receivable=0., held=0,
          sellable=None, target=1., reference=100., policy=None, lock=None,
          suppressed=False, previous=None):
     instrument,spec,point,_,_=fixture(market)
+    _, weight = account_valuation(quantity=held, cash=cash, receivable=receivable, valuation_price=100.)
     account=AccountSnapshot(instrument,instrument.currency,point.decision_at,0,
-        cash,cash if available is None else available,receivable,held,held if sellable is None else sellable)
+        cash,cash if available is None else available,receivable,held,held if sellable is None else sellable,weight)
     return plan_account_decision(TradeIntent(target,DecisionExplanation({'reason':'test'})),
         point,account,reference,spec,owner='best-effort',implementation='a'*64,fee_rate=.001,
         sell_remainder_policy=SellRemainderPolicy.FULL_LIQUIDATION,
@@ -142,7 +143,7 @@ def test_EC03_C05_exact_fee_inclusive_cash_buys_one_unit():
 
 def test_EC03_C06_explanation_cannot_change_order_finances():
     instrument,spec,point,_,_=fixture(MarketId.US)
-    account=AccountSnapshot(instrument,'USD',point.decision_at,0,1000.,1000.,0.,0,0)
+    account=AccountSnapshot(instrument,'USD',point.decision_at,0,1000.,1000.,0.,0,0,0.0)
     arguments=dict(owner='same-account',implementation='a'*64,fee_rate=.001,
         sell_remainder_policy=SellRemainderPolicy.FULL_LIQUIDATION,
         execution_policy=ExecutionPolicy('TARGET_POSITION',{}))

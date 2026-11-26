@@ -46,7 +46,7 @@ def test_historical_channel_adoption_preserves_confirmed_account_and_idempotency
         initial_cash=10000., fee_rate=.001, bars=pd.DataFrame([prior,row]),
         constraints=pd.DataFrame([prior_constraint,constraint]),)
     channel.advance(point.decision_at)
-    before = channel.snapshot('account', at=point.decision_at)
+    before = channel.snapshot('account', at=point.decision_at, valuation_price=prior['Close'])
     plan = plan_account_decision(TradeIntent(1., DecisionExplanation({'reason':'entry'})), point,
         before.account, 10., spec, owner='account', implementation='a'*64, fee_rate=.001,
         execution_policy=ExecutionPolicy("TARGET_POSITION", {}), sell_remainder_policy=SellRemainderPolicy.FULL_LIQUIDATION)
@@ -55,14 +55,14 @@ def test_historical_channel_adoption_preserves_confirmed_account_and_idempotency
     if stale:
         channel.adopt('account', decision)
         channel.advance(point.execution_end)
-        confirmed = channel.snapshot('account', at=point.execution_end)
+        confirmed = channel.snapshot('account', at=point.execution_end, valuation_price=row['Close'])
         stale_point = replace(point, decision_at=point.execution_end, execution_start=point.execution_end,
                               execution_end=point.execution_end+timedelta(hours=6))
         from execution_channels.contracts import AccountExecutionPlan
         stale_plan = from_record(AccountExecutionPlan, {**to_record(plan),
             'plan_identity':'b'*64,'point':to_record(stale_point)})
         assert channel.adopt('account', replace(decision,plan=stale_plan)) is AdoptionStatus.STALE_SNAPSHOT
-        assert channel.snapshot('account', at=point.execution_end) == confirmed
+        assert channel.snapshot('account', at=point.execution_end, valuation_price=row['Close']) == confirmed
         return
     assert channel.adopt('account', decision) is AdoptionStatus.ADOPTED
     assert channel.executor.quantity == 0
@@ -73,7 +73,10 @@ def test_historical_channel_adoption_preserves_confirmed_account_and_idempotency
         channel.finish()
     advanced = channel.advance(point.execution_end)
     assert advanced.completed_plan == plan.plan_identity
-    after = channel.snapshot('account', at=point.execution_end)
+    after = channel.snapshot('account', at=point.execution_end, valuation_price=row['Close'])
+    assert before.account.actual_weight == 0.0
+    marked = after.account.quantity * row['Close']
+    assert after.account.actual_weight == pytest.approx(marked / (after.account.cash + marked))
     assert after.account.quantity == plan.target_quantity
     assert after.position.active.quantity == plan.target_quantity
     assert after.strategy.cycle is not None
@@ -102,7 +105,7 @@ def test_daily_historical_target_retries_across_weekend_then_holds():
         current = replace(point, observed_through=bars[index - 1]['Date'], decision_at=start,
                           execution_start=start, execution_end=end, session_id=start.date().isoformat())
         channel.advance(start)
-        snapshot = channel.snapshot('account', at=start)
+        snapshot = channel.snapshot('account', at=start, valuation_price=reference)
         prior = channel.previous_daily_execution('account', at=start)
         if index > 1:
             assert prior.previous_session

@@ -65,6 +65,20 @@ class ReplayPoint:
             raise TypeError("execution precision requires ExecutionPrecision")
 
 
+def account_valuation(*, quantity: int, cash: Decimal | float, receivable: Decimal | float,
+                      valuation_price: Decimal | float) -> tuple[Decimal, float | None]:
+    """Value confirmed holdings on the channel price basis. Cash includes reservations."""
+    _quantity(quantity, "quantity")
+    _amount(cash, "cash")
+    _amount(receivable, "receivable")
+    _amount(valuation_price, "valuation_price")
+    if valuation_price <= 0:
+        raise ValueError("valuation price must be positive")
+    position_value = quantity * Decimal(str(valuation_price))
+    equity = Decimal(str(cash)) + Decimal(str(receivable)) + position_value
+    return equity, float(position_value / equity) if equity else None
+
+
 @dataclass(frozen=True, slots=True)
 class AccountSnapshot:
     instrument: InstrumentId
@@ -76,6 +90,7 @@ class AccountSnapshot:
     receivable: float | Decimal
     quantity: int
     sellable_quantity: int
+    actual_weight: float | None
 
     def __post_init__(self):
         if type(self.instrument) is not InstrumentId:
@@ -89,6 +104,13 @@ class AccountSnapshot:
             _amount(getattr(self, name), name)
         if self.available_cash > self.cash or self.sellable_quantity > self.quantity:
             raise ValueError("available assets exceed confirmed account assets")
+        if self.cash == self.receivable == self.quantity == 0:
+            if self.actual_weight is not None:
+                raise ValueError("a zero-equity account has undefined actual weight")
+        elif type(self.actual_weight) is not float or not 0.0 <= self.actual_weight <= 1.0:
+            raise ValueError("actual weight must be a finite fraction of confirmed equity")
+        elif not self.quantity and self.actual_weight != 0.0:
+            raise ValueError("an empty position must have zero actual weight")
 
 
 @dataclass(frozen=True, slots=True)

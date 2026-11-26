@@ -55,6 +55,7 @@ def facts(candidate, prepared, index=1):
         0.0,
         0,
         0,
+        0.0,
     )
     return interval, portfolio, account
 
@@ -301,7 +302,7 @@ def step(ctx,state):
         position = PositionFeedback(PositionCycle("cycle", entry, last, 3, 30.3, 0.0, 0.3, 2, 0))
         portfolio = EquityPortfolio(100000.0, 3, 0.0, 0, cycle_entry=entry.start, cycle_cost=30.3)
         state = AccountStrategyState(cycle=CycleState("cycle", entry.start, StateRecord()))
-        account = replace(account, quantity=3, sellable_quantity=3)
+        account = replace(account, quantity=3, sellable_quantity=3, actual_weight=30.0 / 100030.0)
     elif scenario in {"adjustment", "suppressed"}:
         events = (
             RecognizedAccountEvent(

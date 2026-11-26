@@ -8,6 +8,7 @@ from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 import math
+from .contracts import account_valuation
 from .planning.result import PlanningResult, PlanningStatus, PlanningConstraint
 
 
@@ -101,9 +102,10 @@ class DecisionExecutionEffect:
                 raise ValueError('execution values require finite nonnegative Decimal amounts')
         if self.valuation_price <= 0 or self.available_cash > self.cash:
             raise ValueError('execution valuation or available cash is invalid')
-        if self.equity != self.cash + self.receivable + self.actual_quantity * self.valuation_price:
+        equity, weight = account_valuation(quantity=self.actual_quantity, cash=self.cash,
+            receivable=self.receivable, valuation_price=self.valuation_price)
+        if self.equity != equity:
             raise ValueError('execution equity differs from confirmed account')
-        weight = None if not self.equity else float(self.actual_quantity * self.valuation_price / self.equity)
         deviation = None if weight is None else weight - self.target_weight
         if self.actual_weight != weight or self.weight_deviation != deviation:
             raise ValueError('execution weight differs from confirmed valuation')
@@ -139,8 +141,8 @@ account has undefined weights rather than a fabricated zero achievement.
     else:
         status = ExecutionEffectStatus.NOT_EXECUTED
     amounts = tuple(Decimal(str(x)) for x in (cash, available_cash, receivable, valuation_price))
-    equity = amounts[0] + amounts[2] + actual_quantity * amounts[3]
-    weight = None if not equity else float(actual_quantity * amounts[3] / equity)
+    equity, weight = account_valuation(quantity=actual_quantity, cash=amounts[0],
+        receivable=amounts[2], valuation_price=amounts[3])
     return DecisionExecutionEffect(decision_id, at, status, not any(x.in_flight for x in orders),
         target_weight, planning.desired_quantity, planning.planned_quantity, actual_quantity,
         *amounts, equity, weight, None if weight is None else weight-target_weight,

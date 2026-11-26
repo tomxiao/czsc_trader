@@ -22,7 +22,7 @@ def prepared_facts(tmp_path, market=MarketId.US):
         tmp_path, market, BarFrequency.M30, with_executor=False)
     interval = TimeInterval(prepared._data.starts[1], prepared._data.ends[1])
     account = AccountSnapshot(candidate.instrument, candidate.definition.execution_spec.account.currency,
-        interval.start, 0, 100000., 100000., 0., 0, 0)
+        interval.start, 0, 100000., 100000., 0., 0, 0, 0.0)
     return candidate, prepared, interval, account
 
 
@@ -35,7 +35,8 @@ def test_direct_plan_projection_matches_canonical_record_path(tmp_path, market):
     kwargs = dict(owner='projection-account', implementation=candidate.implementation_hash,
         fee_rate=.001, sell_remainder_policy='STRICT_STEP', reference_price=10.,
         execution_policy=candidate.definition.execution_policy)
-    actual = boundary.execution_plan(result, account, candidate.definition.execution_spec, **kwargs)
+    execution_account = from_record(ec.AccountSnapshot, to_record(account))
+    actual = boundary.execution_plan(result, execution_account, candidate.definition.execution_spec, **kwargs)
     record = to_record(result.proposal.decision)
     record['explanation'] = {'facts': result.proposal.decision.explanation.to_dict()}
     expected = plan_account_decision(from_record(TradeIntent, record),

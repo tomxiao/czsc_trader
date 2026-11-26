@@ -75,6 +75,7 @@ class AccountSnapshot:
     receivable: float | Decimal
     quantity: int
     sellable_quantity: int
+    actual_weight: float | None
 
     def __post_init__(self):
         if type(self.instrument) is not InstrumentId:
@@ -88,6 +89,13 @@ class AccountSnapshot:
             _amount(getattr(self, name), name)
         if self.available_cash > self.cash or self.sellable_quantity > self.quantity:
             raise ValueError("available assets exceed confirmed account assets")
+        if self.cash == self.receivable == self.quantity == 0:
+            if self.actual_weight is not None:
+                raise ValueError("a zero-equity account has undefined actual weight")
+        elif type(self.actual_weight) is not float or not 0.0 <= self.actual_weight <= 1.0:
+            raise ValueError("actual weight must be a finite fraction of confirmed equity")
+        elif not self.quantity and self.actual_weight != 0.0:
+            raise ValueError("an empty position must have zero actual weight")
 
 
 @dataclass(frozen=True, slots=True)

@@ -99,10 +99,10 @@ def execution_admission(plan, snapshot, document, proposal, *, state_binding,
         document, transition, context, rules)
 
 
-def strategy_account_snapshot(account, document, rules, at, available_cash, instrument):
+def strategy_account_snapshot(account, document, rules, at, available_cash, instrument, *, valuation_price):
     from execution_channels.futu.v4_admission import decision_snapshot
     from strategy_runtime.replay_contracts import AccountSnapshot as StrategySnapshot
-    value = decision_snapshot(account, document, rules, at, available_cash)
+    value = decision_snapshot(account, document, rules, at, available_cash, valuation_price=valuation_price)
     fields = to_record(value)
     fields["instrument"] = instrument
     return StrategySnapshot(**fields)

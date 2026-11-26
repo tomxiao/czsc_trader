@@ -5,7 +5,7 @@ from decimal import Decimal
 from types import MappingProxyType
 from typing import Mapping
 
-from ..contracts import AccountExecutionPlan, AccountSnapshot
+from ..contracts import AccountExecutionPlan, AccountSnapshot, account_valuation
 from ..instruments import TimeInterval
 from ..state import AccountStrategyState, CycleState, StateRecord
 from .adoption import AdoptionOrder, AdoptionLeg
@@ -156,7 +156,7 @@ def prepare_v4_adoption(plan: AccountExecutionPlan, snapshot: AccountSnapshot, d
 
 
 def decision_snapshot(account: Mapping[str, object], document: dict, rules: EquityAccountRules,
-                      at: datetime, available_cash: Decimal) -> AccountSnapshot:
+                      at: datetime, available_cash: Decimal, *, valuation_price: Decimal) -> AccountSnapshot:
     """Read confirmed quantities and sellability locks into the channel account view."""
     from .equity_account_state import position_from_dict
     if type(rules) is not EquityAccountRules or type(available_cash) is not Decimal:
@@ -170,6 +170,9 @@ def decision_snapshot(account: Mapping[str, object], document: dict, rules: Equi
                  if datetime.fromisoformat(lock["at"]) > at)
     if locked > quantity:
         raise ValueError("V4 locked holdings exceed confirmed quantity")
+    cash = Decimal(account["cash"]) + Decimal(account["frozen_cash"])
+    receivable = Decimal(account["receivable"])
+    _, weight = account_valuation(quantity=quantity, cash=cash, receivable=receivable,
+        valuation_price=valuation_price)
     return AccountSnapshot(rules.instrument, rules.execution.account.currency, at, state.revision,
-        Decimal(account["cash"])+Decimal(account["frozen_cash"]), available_cash,
-        Decimal(account["receivable"]), quantity, quantity-locked)
+        cash, available_cash, receivable, quantity, quantity-locked, weight)

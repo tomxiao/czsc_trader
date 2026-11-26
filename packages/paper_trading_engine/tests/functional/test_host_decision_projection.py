@@ -28,7 +28,7 @@ def projected():
     state=AccountStepResult(intent,StateRecord((('seen',7),)),StateRecord((('entry',1),)))
     point=ReplayPoint(start-timedelta(days=1),start,start,end,'2026-11-05',ExecutionPrecision.BAR_INTERVAL)
     proposal=AccountDecisionProposal(state,point,3)
-    snapshot=AccountSnapshot(instrument,'USD',start,0,Decimal('1000'),Decimal('1000'),Decimal(0),0,0)
+    snapshot=AccountSnapshot(instrument,'USD',start,0,Decimal('1000'),Decimal('1000'),Decimal(0),0,0,0.0)
     plan=execution_plan(proposal,snapshot,spec,reference=100.,execution_policy=ExecutionPolicy('TARGET_POSITION',{}),
         cycle_budget=None,locked_quantity=None,owner='strategy-account',implementation='a'*64,
         fee_rate=.001,sell_remainder_policy='FULL_LIQUIDATION')

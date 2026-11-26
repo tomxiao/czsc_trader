@@ -11,7 +11,7 @@ from bisect import bisect_right
 
 import pandas as pd
 
-from ..contracts import (AccountExecutionPlan, AccountSnapshot, EquityPortfolio,
+from ..contracts import (account_valuation, AccountExecutionPlan, AccountSnapshot, EquityPortfolio,
                          PositionFeedback, RecognizedAccountEvent, CycleBudget)
 from ..instruments import InstrumentId
 from ..daily_execution import PreviousDailyExecution, daily_execution_outcome
@@ -225,7 +225,7 @@ class HistoricalReplayChannel:
             None if entry_cash is None else Decimal(entry_cash),
             Decimal(0) if active is None else Decimal(str(active.buy_cost)))
 
-    def snapshot(self, account_id: str, *, at: datetime,
+    def snapshot(self, account_id: str, *, at: datetime, valuation_price: float | Decimal,
                  observed_through: datetime | None = None) -> HistoricalSnapshot:
         self._account(account_id)
         if self._failed or self._clock != at or self._pending is not None:
@@ -237,9 +237,11 @@ class HistoricalReplayChannel:
             raise ValueError('historical reference must identify a completed observation')
         portfolio = self.executor.snapshot_at(reference, at)
         events, cursor = self.executor.recognized_events_since(self.state.event_cursor, at)
+        _, weight = account_valuation(quantity=self.executor.quantity, cash=self.executor.cash,
+            receivable=self.executor.receivable, valuation_price=valuation_price)
         account = AccountSnapshot(self.instrument, self.instrument.currency, at, self.executor.revision,
             self.executor.cash, self.executor.cash, self.executor.receivable,
-            self.executor.quantity, self.executor._sellable(at))
+            self.executor.quantity, self.executor._sellable(at), weight)
         return HistoricalSnapshot(account, portfolio, self.executor.position_feedback, self.state,
                                   self.executor.cycle_budget, self.executor.locked_quantity, events, cursor)
 
