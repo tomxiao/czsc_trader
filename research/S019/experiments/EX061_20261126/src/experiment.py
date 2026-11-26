@@ -60,39 +60,43 @@ def load_policy(directory):
     return module
 
 
+def train_one(market, cutoff, h, depth, cid, group):
+    x, prices, times = market
+    n = sum(t[:10] <= cutoff for t in times)
+    paths = np.lib.stride_tricks.sliding_window_view(prices[:n], h + 1)
+    relative = paths / paths[:, :1] - 1.
+    path_nav = 1. + relative[:, :, None] * WEIGHTS
+    peaks = np.maximum.accumulate(path_nav, axis=1)
+    max_dd = np.max(1. - path_nav / peaks, axis=1)
+    labels = np.log(path_nav[:, -1]) - 2. * max_dd ** 2
+    model = ExtraTreesRegressor(n_estimators=12, max_depth=depth, min_samples_leaf=35,
+                                random_state=61019, n_jobs=1).fit(x[:n-h], labels)
+    directory = SCRATCH / cid
+    directory.mkdir(parents=True, exist_ok=True)
+    copyfile(EXP / "src/policy.py", directory / "policy.py")
+    trees = []
+    for estimator in model.estimators_:
+        tree = estimator.tree_
+        trees.append([(-1, tree.value[k, :, 0].tolist()) if left == -1 else
+                      (int(left), int(tree.children_right[k]), int(tree.feature[k]), float(tree.threshold[k]))
+                      for k, left in enumerate(tree.children_left)])
+    (directory / "weights.py").write_text("TREES = " + repr(trees) + "\n", encoding="utf-8", newline="\n")
+    module = load_policy(directory)
+    test = x[:n-h:17]
+    np.testing.assert_allclose([module.utilities(row, module.TREES) for row in test],
+                               model.predict(test), atol=1e-14, rtol=0.)
+    candidate = make_candidate(cid)
+    return dict(id=cid, group=group, h=h, depth=depth, samples=n-h, cutoff=cutoff,
+        first_observation=times[0], last_observation=times[n-h-1], last_label=times[n-1],
+        source_sha256=candidate.definition.source_sha256, content_sha256=candidate.content_identity.content_sha256)
+
+
 def train_models():
-    x, prices, times = training_market()
+    market = training_market()
     manifest = []
     for group, cutoff, offset in (("early", "2024-12-31", 8200), ("full", str(LAST), 8210)):
-        n = sum(t[:10] <= cutoff for t in times)
         for i, (h, depth) in enumerate(CONFIGS):
-            paths = np.lib.stride_tricks.sliding_window_view(prices[:n], h + 1)
-            relative = paths / paths[:, :1] - 1.
-            path_nav = 1. + relative[:, :, None] * WEIGHTS
-            peaks = np.maximum.accumulate(path_nav, axis=1)
-            max_dd = np.max(1. - path_nav / peaks, axis=1)
-            labels = np.log(path_nav[:, -1]) - 2. * max_dd ** 2
-            model = ExtraTreesRegressor(n_estimators=12, max_depth=depth, min_samples_leaf=35,
-                                        random_state=61019, n_jobs=1).fit(x[:n-h], labels)
-            cid = f"C{offset+i}"
-            directory = SCRATCH / cid
-            directory.mkdir(parents=True, exist_ok=True)
-            copyfile(EXP / "src/policy.py", directory / "policy.py")
-            trees = []
-            for estimator in model.estimators_:
-                tree = estimator.tree_
-                trees.append([(-1, tree.value[k, :, 0].tolist()) if left == -1 else
-                              (int(left), int(tree.children_right[k]), int(tree.feature[k]), float(tree.threshold[k]))
-                              for k, left in enumerate(tree.children_left)])
-            (directory / "weights.py").write_text("TREES = " + repr(trees) + "\n", encoding="utf-8", newline="\n")
-            module = load_policy(directory)
-            test = x[::17]
-            np.testing.assert_allclose([module.utilities(row, module.TREES) for row in test],
-                                       model.predict(test), atol=1e-14, rtol=0.)
-            candidate = make_candidate(cid)
-            manifest.append(dict(id=cid, group=group, h=h, depth=depth, samples=n-h, cutoff=cutoff,
-                first_observation=times[0], last_observation=times[n-h-1], last_label=times[n-1],
-                source_sha256=candidate.definition.source_sha256, content_sha256=candidate.content_identity.content_sha256))
+            manifest.append(train_one(market, cutoff, h, depth, f"C{offset+i}", group))
     save(OUT / "training.json", dict(sklearn=sklearn.__version__, numpy=np.__version__, input_account=PRIOR,
                                      rows=manifest))
 
