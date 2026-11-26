@@ -701,6 +701,7 @@ class ProviderBinding:
     name: str
     revision: str
     fetch: Provider
+    cache_revision: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("name", "revision"):
@@ -710,6 +711,10 @@ class ProviderBinding:
             object.__setattr__(self, name, value.strip())
         if not callable(self.fetch):
             raise TypeError("provider fetch must be callable")
+        if self.cache_revision is not None and (
+            type(self.cache_revision) is not str or not self.cache_revision.strip()
+        ):
+            raise ValueError("provider cache revision must be a non-empty string")
 
 
 @dataclass(frozen=True, slots=True)

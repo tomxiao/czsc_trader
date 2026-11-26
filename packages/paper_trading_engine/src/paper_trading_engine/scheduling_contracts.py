@@ -5,6 +5,7 @@ from dataflows import TimeInterval
 from execution_channels.execution_intervals import ExecutionInterval
 
 DAILY_CLOSE_DELAY = timedelta(hours=5)
+OVERNIGHT_CLOSE_DELAYS = {("US", "futu.request_trading_days"): timedelta(hours=5)}
 
 
 @dataclass(frozen=True, slots=True)

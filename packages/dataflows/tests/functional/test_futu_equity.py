@@ -36,6 +36,40 @@ def request(product, adjustment=PriceAdjustment.NONE, frequency=BarFrequency.M30
                               EquityQuery(product, date(2026, 11, 27), date(2026, 11, 27), frequency, adjustment))
 
 
+def test_future_session_receipt_replaces_open_time_only_for_new_preparations(tmp_path, monkeypatch):
+    from dataflows import futu_equity
+
+    confirmed = datetime(2026, 11, 25, 18, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return confirmed.astimezone(tz)
+
+    monkeypatch.setattr(futu_equity, "datetime", Clock)
+    req = request(EquityProduct.SESSIONS)
+    bindings = futu_equity_bindings(source=req.parameters.source, quote_context=Quotes())
+    key = req.parameters.provider_key
+    binding = bindings[key]
+
+    def original(request):
+        frame, metadata = binding.fetch(request)
+        frame["AvailableDate"] = frame.Date
+        return frame, metadata
+
+    def flows(b):
+        return Dataflows(base_dir=tmp_path, space=DataSpace(Path("calendar")),
+                         providers=ProviderConfig(bindings={}, equity_bindings={key: b}))
+
+    old = flows(ProviderBinding(binding.name, binding.revision, original)).prepare((req,), policy=PreparePolicy.REUSE)
+    current = flows(binding)
+    fresh = current.prepare((req,), policy=PreparePolicy.REUSE)
+    assert old.ready and fresh.ready and old.reference != fresh.reference
+    prior = current.fetch(req, prepared=old.reference).dataframe.iloc[0]
+    row = current.fetch(req, prepared=fresh.reference).dataframe.iloc[0]
+    assert row.AvailableDate == confirmed < row.Date == prior.Date == prior.AvailableDate
+
+
 @pytest.mark.parametrize("adjustment,autype,frequency", [
     (PriceAdjustment.BACKWARD, "hfq", BarFrequency.DAILY),
     (PriceAdjustment.NONE, "None", BarFrequency.M30),

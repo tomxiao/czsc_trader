@@ -77,7 +77,8 @@ def prepare_equity_decision(dataflows, candidate, binding, requests, interval, *
     sessions, trading_sessions = None, ()
     if candidate.definition.session_context:
         frame = products['sessions']
-        sessions = frame.loc[(frame.Date <= cutoff) & (frame.AvailableDate <= cutoff)].copy(deep=True)
+        # The target session can already be announced before its opening bar.
+        sessions = frame.loc[(frame.Date <= interval.start) & (frame.AvailableDate <= cutoff)].copy(deep=True)
         known_days = set(sessions.SessionDate)
         trading_sessions = tuple(s for s in sessions_from_metadata(metadata['sessions'])
                                  if s.session_date.isoformat() in known_days)

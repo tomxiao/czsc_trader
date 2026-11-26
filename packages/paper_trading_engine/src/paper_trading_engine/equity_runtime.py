@@ -30,7 +30,7 @@ from .account_binding import AccountStrategyBinding
 from .execution_reference import ExecutionReferenceBinding
 from .equity_advice import EquityAdviceClient, PreparedEquityDecision, prepare_equity_decision
 from .srt_advice_client import _strategy_identity
-from .scheduling_contracts import DAILY_CLOSE_DELAY, ScheduledDecision
+from .scheduling_contracts import DAILY_CLOSE_DELAY, OVERNIGHT_CLOSE_DELAYS, ScheduledDecision
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,7 +293,7 @@ class EquityRuntimeAdviceClient:
             return inputs
 
     def _forward_requests(self, recipe, interval, candidate, *, cutoff):
-        calendars = self._calendar_products(recipe, interval.start)
+        calendars = self._calendar_products(recipe, cutoff)
         from strategy_runtime.data_preparation import forward_equity_requests
         requests, items = forward_equity_requests(
             recipe.binding, interval, candidate.definition, calendars, cutoff=cutoff)
@@ -315,7 +315,10 @@ class EquityRuntimeAdviceClient:
             requests, items = self._forward_requests(recipe, interval, candidate, cutoff=cutoff)
             result = self.dataflows.prepare(requests, policy=PreparePolicy.REUSE)
             if not result.ready:
-                raise ValueError('forward V5 input preparation is incomplete: ' + '; '.join(str(x.error) for x in result.items if not x.ready))
+                missing = '; '.join(
+                    f'{item.request.symbol} {item.request.frequency} {item.request.dataset}: {item.error.message}'
+                    for item in result.items if not item.ready)
+                raise ValueError('forward V5 input preparation is incomplete: ' + missing)
             identities = {item.request.parameters: item.identity.content_sha256 for item in result.items}
             products = dict(items)
             binding = replace(recipe.binding, prepared=result.reference, request_bindings=tuple(items),
@@ -405,7 +408,7 @@ class EquityRuntimeAdviceClient:
         previous = task.execution_interval.previous_window
         if (candidate.definition.execution_spec.decision_clock is BarFrequency.M30
                 and previous is not None and prepared.history.Date.iloc[-1] != previous.end):
-            raise ValueError('30-minute decision requires the immediately preceding completed bar')
+            raise ValueError(f'{candidate.instrument.symbol} 30m requires the completed bar ending {previous.end.isoformat()}')
         if prior_decision is not None and prepared.data_identity != prior_decision.get('prepared_data_identity'):
             raise RuntimeError('rerun inputs differ from the current adopted decision')
         if recipe is not None or prior_decision is not None:
@@ -441,7 +444,8 @@ class EquityRuntimeAdviceClient:
             else:
                 prepared = flows.prepare((request,), policy=PreparePolicy.REUSE)
                 if not prepared.ready:
-                    raise ValueError(f'STRATEGY_DATA_UNAVAILABLE {window.name}: {prepared.items[0].error}')
+                    raise ValueError(f'STRATEGY_DATA_UNAVAILABLE {window.name} {request.symbol} '
+                                     f'{request.frequency} {window.start}..{window.end}: {prepared.items[0].error.message}')
                 reference = prepared.reference
             result = flows.fetch(request, prepared=reference)
             if pinned is not None and result.ready and result.identity.content_sha256 != pinned[window].prepared_slice_sha256:
@@ -480,6 +484,8 @@ class EquityRuntimeAdviceClient:
                 candidate.definition.execution_policy.settings.get('execution_trigger') == INTERVAL_TARGET_TRIGGER)
         use_interval = self._interval_policies[release_hash]
         frequency = BarFrequency(rules.execution.decision_clock.value)
+        metadata = fetched.identity.metadata
+        overnight_delay = OVERNIGHT_CLOSE_DELAYS.get((metadata.get("source_calendar"), metadata.get("calendar_source")))
         cycles = execution_intervals(ChannelInterval(window.start, window.end)
             for session in sessions for window in session.bars(frequency))
         for cycle in cycles:
@@ -494,6 +500,9 @@ class EquityRuntimeAdviceClient:
                 decision_at = cycle.start + DAILY_CLOSE_DELAY
             elif use_interval:
                 decision_at = max(cycle.start, available)
+                if (overnight_delay is not None and cycle.previous_window is not None
+                        and cycle.start.astimezone(rules.timezone).date() < session_date):
+                    decision_at = max(decision_at, cycle.start + overnight_delay)
             else:
                 decision_at = window.start
             if decision_at > window.start:

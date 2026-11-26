@@ -1,5 +1,5 @@
 """Quote-only US equity adapter. The host owns the OpenQuoteContext lifecycle."""
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -29,6 +29,7 @@ def futu_equity_bindings(*, source: SourceRef, quote_context, maximum_pages: int
         ret, days = quote_context.request_trading_days(market="US", start=start, end=end)
         if ret != 0:
             raise SourceRequestError("Futu trading calendar failed", result=ret, detail=str(days))
+        calendar_received_at = datetime.now(timezone.utc).astimezone(ZoneInfo(p.instrument.timezone))
         zone = ZoneInfo(p.instrument.timezone)
         sessions = []
         for item in days:
@@ -52,8 +53,12 @@ def futu_equity_bindings(*, source: SourceRef, quote_context, maximum_pages: int
                                           for i in research_policy.unavailable_intervals],
             }
         if p.query.product is EquityProduct.SESSIONS:
+            # A future session is known once Futu returns its schedule. For
+            # historical rows keep the existing session-open convention.
+            metadata["available_at"] = "EARLIER_OF_SESSION_OPEN_AND_CALENDAR_RECEIPT"
             return pd.DataFrame({"Date": [s.segments[0].start for s in sessions],
-                                 "AvailableDate": [s.segments[0].start for s in sessions],
+                                 "AvailableDate": [min(s.segments[0].start, calendar_received_at)
+                                                   for s in sessions],
                                  "SessionDate": [s.session_date.isoformat() for s in sessions]}), metadata
         code = "US." + p.instrument.symbol
         pages, key, keys, receipts = [], None, set(), []
@@ -120,6 +125,8 @@ def futu_equity_bindings(*, source: SourceRef, quote_context, maximum_pages: int
             result = result.reset_index()
         return result.sort_values("Date").reset_index(drop=True), metadata
 
-    products = (EquityProduct.BARS, EquityProduct.SESSIONS)
-    return {ProviderKey(product, MarketId.US, source): ProviderBinding(source.provider, source.revision, fetch)
-            for product in products}
+    return {
+        ProviderKey(EquityProduct.BARS, MarketId.US, source): ProviderBinding(source.provider, source.revision, fetch),
+        ProviderKey(EquityProduct.SESSIONS, MarketId.US, source): ProviderBinding(
+            source.provider, source.revision, fetch, cache_revision="calendar-receipt-v1"),
+    }

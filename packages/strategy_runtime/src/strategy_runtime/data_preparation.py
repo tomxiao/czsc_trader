@@ -171,7 +171,7 @@ def forward_equity_requests(binding, interval, definition, calendars, *, cutoff)
         elif parameters.query.product is EquityProduct.SESSIONS:
             # Calendar dates, not future market observations, are needed to
             # schedule the next legal sellability/settlement boundary.
-            day += timedelta(days=14)
+            day = cutoff.astimezone(ZoneInfo(parameters.instrument.timezone)).date() + timedelta(days=14)
         else:
             raise ValueError('strategy-only recipe contains an execution product')
         items.append((role, replace(parameters, query=replace(parameters.query, end=day,

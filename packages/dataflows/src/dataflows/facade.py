@@ -1267,6 +1267,7 @@ class Dataflows:
             key = hashlib.sha256(json.dumps({
                 "request": selector,
                 "provider": binding.name if binding else None,
+                **({"cache_revision": binding.cache_revision} if binding and binding.cache_revision else {}),
                 **({"provider_revision": binding.revision} if binding and request.dataset.value.startswith("equity.") else {}),
             }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             planned.append((request, binding, record, key))
