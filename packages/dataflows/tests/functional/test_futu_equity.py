@@ -47,8 +47,15 @@ def test_future_session_receipt_replaces_open_time_only_for_new_preparations(tmp
             return confirmed.astimezone(tz)
 
     monkeypatch.setattr(futu_equity, "datetime", Clock)
-    req = request(EquityProduct.SESSIONS)
-    bindings = futu_equity_bindings(source=req.parameters.source, quote_context=Quotes())
+    class CalendarQuotes(Quotes):
+        def request_trading_days(self, **kwargs):
+            return 0, [{"time": "2026-10-30", "trade_date_type": "WHOLE"},
+                       {"time": "2026-11-27", "trade_date_type": "MORNING"}]
+
+    parameters = request(EquityProduct.SESSIONS).parameters
+    req = EquityDataRequest(parameters.instrument, parameters.source,
+                            EquityQuery(EquityProduct.SESSIONS, date(2026, 10, 30), date(2026, 11, 27)))
+    bindings = futu_equity_bindings(source=req.parameters.source, quote_context=CalendarQuotes())
     key = req.parameters.provider_key
     binding = bindings[key]
 
@@ -65,8 +72,9 @@ def test_future_session_receipt_replaces_open_time_only_for_new_preparations(tmp
     current = flows(binding)
     fresh = current.prepare((req,), policy=PreparePolicy.REUSE)
     assert old.ready and fresh.ready and old.reference != fresh.reference
-    prior = current.fetch(req, prepared=old.reference).dataframe.iloc[0]
-    row = current.fetch(req, prepared=fresh.reference).dataframe.iloc[0]
+    prior = current.fetch(req, prepared=old.reference).dataframe.iloc[-1]
+    historical, row = current.fetch(req, prepared=fresh.reference).dataframe.itertuples(index=False)
+    assert historical.Date == historical.AvailableDate == datetime(2026, 10, 30, 13, 30, tzinfo=timezone.utc)
     assert row.AvailableDate == confirmed < row.Date == prior.Date == prior.AvailableDate
 
 

@@ -29,7 +29,7 @@ def futu_equity_bindings(*, source: SourceRef, quote_context, maximum_pages: int
         ret, days = quote_context.request_trading_days(market="US", start=start, end=end)
         if ret != 0:
             raise SourceRequestError("Futu trading calendar failed", result=ret, detail=str(days))
-        calendar_received_at = datetime.now(timezone.utc).astimezone(ZoneInfo(p.instrument.timezone))
+        calendar_received_at = datetime.now(timezone.utc)
         zone = ZoneInfo(p.instrument.timezone)
         sessions = []
         for item in days:
