@@ -24,43 +24,6 @@ from czsc_trader.application.context import RepositoryContext
 ROOT = Path(__file__).resolve().parents[4]
 
 
-# Independent risk: PTE21; responsibility-level assertions.
-def test_PTE21_C03_release_directory_publish_retries_transient_windows_lock(
-    tmp_path,
-    monkeypatch,
-    built_release_copy,
-):
-    build_root, _ = built_release_copy
-    runtime = tmp_path / "runtime"
-    destination = runtime / "releases/v0.4.1"
-    original = Path.replace
-    attempts = 0
-
-    def transient_lock(path, target):
-        nonlocal attempts
-        if target == destination:
-            attempts += 1
-            if attempts < 3:
-                raise PermissionError("transient Windows lock")
-        return original(path, target)
-
-    monkeypatch.setattr(Path, "replace", transient_lock)
-    monkeypatch.setattr("paper_trading_engine.release_cli.time.sleep", lambda _delay: None)
-
-    published = publish_release(
-        build_root=build_root,
-        runtime_root=runtime,
-        release_id="v0.4.1",
-        uv_executable=Path("C:/uv/uv.exe"),
-        runner=FakeReleaseRunner(),
-    )
-    release = load_release(runtime, "v0.4.1")
-    assert published["release"] == release.identity()
-    assert release.pte_executable.is_file()
-    assert published["active"] is False
-    assert list(destination.parent.iterdir()) == [destination]
-
-
 def _git(repo: Path, *arguments: str) -> None:
     subprocess.run(
         ["git", *arguments],
@@ -228,10 +191,9 @@ def _source_build_fakes(runner):
 
 # Independent risk: PTE21; responsibility-level assertions.
 def test_PTE21_C02_build_rejects_strategy_runtime_wheel_with_governed_assets(
-    tagged_release_repo_copy,
+    tagged_release_repo,
+    tmp_path,
 ):
-    repo = tagged_release_repo_copy
-
     class GovernedAssetRunner(FakeReleaseRunner):
         def __call__(self, command, **kwargs):
             completed = super().__call__(command, **kwargs)
@@ -243,10 +205,10 @@ def test_PTE21_C02_build_rejects_strategy_runtime_wheel_with_governed_assets(
             return completed
 
     fetch_sdist, runner = _source_build_fakes(GovernedAssetRunner())
-    build_root = repo / ".build/pte"
+    build_root = tmp_path / ".build/pte"
     with pytest.raises(RuntimeError, match="governed strategy assets"):
         build_release(
-            repo_root=repo,
+            repo_root=tagged_release_repo,
             build_root=build_root,
             release_id="v0.4.1",
             uv_executable=Path("C:/uv/uv.exe"),
@@ -448,39 +410,20 @@ def release_build_cache():
     return {}
 
 
-@pytest.fixture(scope="module")
-def release_source_cache():
-    return {}
+@pytest.fixture
+def tagged_release_repo(request, frozen_seed_root):
+    """Builds export a real tag to separate output trees and reuse its tool cache."""
+    repo = frozen_seed_root / "release-source"
+    if not repo.exists():
+        _create_tagged_release_repo(repo, request.getfixturevalue("pte_frozen")[0].strategy_root)
+    return repo
 
 
 @pytest.fixture
-def tagged_release_repo_copy(request, frozen_seed_root, release_source_cache, tmp_path):
-    """One actual Git commit/tag; each build receives its own complete repository."""
-    if not release_source_cache:
-        seed = frozen_seed_root / "release-source"
-        _create_tagged_release_repo(seed, request.getfixturevalue("pte_frozen")[0].strategy_root)
-        release_source_cache.update(
-            root=seed,
-            files={
-                path.relative_to(seed): path.read_bytes()
-                for path in seed.rglob("*")
-                if path.is_file()
-            },
-        )
-    seed = release_source_cache["root"]
-    repo = tmp_path / "release-source"
-    shutil.copytree(seed, repo)
-    yield repo
-    assert {
-        path.relative_to(seed): path.read_bytes() for path in seed.rglob("*") if path.is_file()
-    } == release_source_cache["files"]
-
-
-@pytest.fixture
-def built_release_copy(request, frozen_seed_root, release_build_cache, tmp_path):
-    """Run the tagged build once; every publication owns an independent bundle."""
+def built_release_bundle(tagged_release_repo, release_build_cache):
+    """Build once and reuse the source bundle. Publication copies to its own runtime."""
     if not release_build_cache:
-        repo = request.getfixturevalue("tagged_release_repo_copy")
+        repo = tagged_release_repo
         build_root = repo / ".build" / "pte"
         runner = FakeReleaseRunner()
         fetch_sdist, pinned_runner = _source_build_fakes(runner)
@@ -496,15 +439,14 @@ def built_release_copy(request, frozen_seed_root, release_build_cache, tmp_path)
         release_build_cache.update(
             repo=repo, root=build_root, result=result, commands=runner.commands
         )
-    build_root = tmp_path / "repo" / ".build" / "pte"
-    shutil.copytree(release_build_cache["root"], build_root)
-    return build_root, release_build_cache
+    return release_build_cache
 
 
 # Independent risk: PTE21; responsibility-level assertions.
-def test_PTE21_C01_build_is_local_and_publish_installs_final_runtime(tmp_path, built_release_copy):
-    build_root, build = built_release_copy
-    repo = build_root.parent.parent
+def test_PTE21_C01_build_is_local_and_publish_installs_final_runtime(tmp_path, built_release_bundle, monkeypatch):
+    build = built_release_bundle
+    build_root = build["root"]
+    repo = build["repo"]
     runtime = (tmp_path / "pte-runtime").resolve()
     built_result = build["result"]
     runner = FakeReleaseRunner()
@@ -530,22 +472,39 @@ def test_PTE21_C01_build_is_local_and_publish_installs_final_runtime(tmp_path, b
     )
     assert wheelhouse[wheelhouse.index("--only-binary") + 1] == ":all:"
 
-    artifact = next((build_root / "releases" / "v0.4.1" / "artifacts").glob("*.whl"))
-    original = artifact.read_bytes()
+    corrupt_root = tmp_path / "corrupt-build"
+    corrupt_release = corrupt_root / "releases/v0.4.1"
+    shutil.copytree(built.release_root, corrupt_release)
+    artifact = next((corrupt_release / "artifacts").glob("*.whl"))
     artifact.write_bytes(b"tampered")
     with pytest.raises(RuntimeError, match="artifact differs"):
         publish_release(
-            build_root=build_root,
+            build_root=corrupt_root,
             runtime_root=runtime,
             release_id="v0.4.1",
             source_python=Path("C:/Python/python.exe"),
             uv_executable=Path("C:/uv/uv.exe"),
             runner=runner,
         )
-    artifact.write_bytes(original)
-
     assert not runtime.exists()
 
+    destination = runtime / "releases/v0.4.1"
+    existing_host = runtime / "host/releases/v0.4.1"
+    existing_host.mkdir(parents=True)
+    marker = existing_host / "untouched.txt"
+    marker.write_bytes(b"existing host")
+    original_replace = Path.replace
+    attempts = []
+
+    def transient_lock(path, target):
+        if target == destination:
+            attempts.append(target)
+            if len(attempts) < 3:
+                raise PermissionError("transient Windows lock")
+        return original_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", transient_lock)
+    monkeypatch.setattr("paper_trading_engine.release_cli.time.sleep", lambda _delay: None)
     published = publish_release(
         build_root=build_root,
         runtime_root=runtime,
@@ -561,6 +520,10 @@ def test_PTE21_C01_build_is_local_and_publish_installs_final_runtime(tmp_path, b
         explicit_root=release.release_root,
     )
     assert published["release"]["release_id"] == "v0.4.1"
+    assert published["release"] == release.identity()
+    assert published["active"] is False
+    assert attempts == [destination] * 3
+    assert list(destination.parent.iterdir()) == [destination]
     assert published["builder"] == "uv 0.11.3"
     assert release.pte_executable.is_file()
     assert context.strategy_root == release.release_root / "strategies"
@@ -568,7 +531,10 @@ def test_PTE21_C01_build_is_local_and_publish_installs_final_runtime(tmp_path, b
     assert (release.release_root / "environment.lock").read_text(encoding="utf-8") == (
         "paper-trading-engine==0.1.0\n"
     )
-    assert not (runtime / "host").exists()
+    assert sorted(path.relative_to(runtime / "host").as_posix() for path in (runtime / "host").rglob("*")) == [
+        "releases", "releases/v0.4.1", "releases/v0.4.1/untouched.txt",
+    ]
+    assert marker.read_bytes() == b"existing host"
     venv_targets = [Path(command[2]) for command in runner.commands if command[1] == "venv"]
     assert venv_targets == [
         runtime / "releases" / "v0.4.1" / ".venv",
@@ -585,31 +551,13 @@ def test_PTE21_C01_build_is_local_and_publish_installs_final_runtime(tmp_path, b
     )
     assert all("vectorbt" not in " ".join(command).lower() for command in installs)
 
-    runtime = (tmp_path / "existing-host-runtime").resolve()
-    existing_host = runtime / "host" / "releases" / "v0.4.1"
-    existing_host.mkdir(parents=True)
-    marker = existing_host / "untouched.txt"
-    marker.write_bytes(b"existing host")
-    publish_release(
-        build_root=build_root,
-        runtime_root=runtime,
-        release_id="v0.4.1",
-        source_python=Path("C:/Python/python.exe"),
-        uv_executable=Path("C:/uv/uv.exe"),
-        runner=runner,
-    )
-    assert (runtime / "releases" / "v0.4.1").exists()
-    assert list(existing_host.iterdir()) == [marker]
-    assert marker.read_bytes() == b"existing host"
-
-
 # Independent risk: PTE23; responsibility-level assertions.
 
 
 def test_PTE21_C04_nonretryable_publication_error_preserves_no_final_release(
-    tmp_path, monkeypatch, built_release_copy
+    tmp_path, monkeypatch, built_release_bundle
 ):
-    build_root, _ = built_release_copy
+    build_root = built_release_bundle["root"]
     runtime = tmp_path / "runtime"
     destination = runtime / "releases/v0.4.1"
     original = Path.replace

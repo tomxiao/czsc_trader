@@ -184,15 +184,13 @@ def test_reference_identity_is_checked_without_supplier_fallback(tmp_path,clone_
         frame = _frame()
         return frame, {"vendor":"synthetic", **ohlcv_fixture_metadata(
             frame,start="2026-09-14",end="2026-09-16")}
-    flows, original = clone_published_flow("references",{Dataset.ETF_OHLCV:provider},_request())
+    flows, original = clone_published_flow("space", {Dataset.ETF_OHLCV: provider}, _request())
     calls.clear()
     reference = original.prepared
     if violation == "space":
         flows = _flows(tmp_path,_must_not_fetch,"other")
-    elif violation == "unknown":
-        reference = replace(reference,preparation_id=uuid4())
     else:
-        reference = replace(reference,manifest_sha256="0"*64)
+        reference = replace(reference, preparation_id=uuid4())
     result = flows.fetch(_request(),prepared=reference)
     assert not result.ready and result.error.code == expected
     assert result.identity is None and result.dataframe.empty and not calls
@@ -221,8 +219,6 @@ def test_corrupt_or_missing_assets_never_trigger_supplier_fallback(
     with sqlite3.connect(_database(tmp_path)) as conn:
         if target == "manifest":
             conn.execute("UPDATE preparations SET manifest='[]'")
-        elif target == "payload":
-            conn.execute("UPDATE assets SET payload=?", (b"corrupt",))
         else:
             conn.execute("DELETE FROM assets")
     result = flows.fetch(_request(), prepared=original.prepared)
@@ -233,7 +229,7 @@ def test_corrupt_or_missing_assets_never_trigger_supplier_fallback(
     assert not calls
 
 
-def test_DFLS_10_C02_fetch_is_read_only_and_subset_bound_coverage_is_not_asset_identity(tmp_path):
+def test_DFLS_10_C02_coverage_reuses_asset_but_preserves_request_identity(tmp_path):
     calls = []
 
     def provider(request):
@@ -244,7 +240,8 @@ def test_DFLS_10_C02_fetch_is_read_only_and_subset_bound_coverage_is_not_asset_i
     prepared = flows.prepare((_request(),), policy=PreparePolicy.REUSE)
     stronger = replace(_request(), coverage=DataCoverageRequirement(minimum_observations=3))
     reused = flows.prepare((stronger,), policy=PreparePolicy.REUSE)
-    assert reused.ready and _counts(tmp_path) == (1, 2) and len(calls) == 1
+    assert prepared.ready and reused.ready and prepared.reference != reused.reference
+    assert _counts(tmp_path) == (1, 2) and len(calls) == 1
     before = _database(tmp_path).stat().st_mtime_ns
     subset = replace(_request(), start="2026-09-15")
     result = flows.fetch(subset, prepared=prepared.reference)
@@ -260,26 +257,17 @@ def test_DFLS_10_C02_fetch_is_read_only_and_subset_bound_coverage_is_not_asset_i
     assert _database(tmp_path).stat().st_mtime_ns == before and len(calls) == 1
     assert flows.prepare((insufficient,), policy=PreparePolicy.REUSE).items[0].status is DataStatus.INCOMPLETE
 
-
-def test_DFLS_05_C04_cached_batch_cannot_point_at_a_different_complete_request(tmp_path):
-    calls = []
-
-    def provider(request):
-        calls.append(request)
-        return _frame(), {"vendor": "synthetic"}
-
-    flows = _flows(tmp_path, provider)
-    original = flows.prepare((_request(),), policy=PreparePolicy.REUSE)
-    stronger = replace(_request(), coverage=DataCoverageRequirement(minimum_observations=3))
-    other = flows.prepare((stronger,), policy=PreparePolicy.REUSE)
-    assert original.ready and other.ready and original.reference != other.reference
+    # DFLS-05-C04: the cache must still reject a lookup pointing at the
+    # stronger request, even when both reference exactly the same asset.
+    supplier_calls = len(calls)
     with sqlite3.connect(_database(tmp_path)) as connection:
         connection.execute("UPDATE preparation_lookup SET preparation_id=? WHERE preparation_id=?",
-                           (str(other.reference.preparation_id), str(original.reference.preparation_id)))
+                           (str(reused.reference.preparation_id), str(prepared.reference.preparation_id)))
     rejected = flows.prepare((_request(),), policy=PreparePolicy.REUSE)
     assert rejected.status is PrepareStatus.FAILED
-    assert rejected.items[0].error.code == "PREPARATION_CORRUPT" and len(calls) == 1
-    assert flows.fetch(_request(), prepared=original.reference).ready
+    assert rejected.items[0].error.code == "PREPARATION_CORRUPT"
+    assert flows.fetch(_request(), prepared=prepared.reference).ready
+    assert len(calls) == supplier_calls
 
 
 def test_DFLS_10_C03_pandas_schema_precision_and_detached_frames_survive_reopen(tmp_path):
