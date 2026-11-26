@@ -59,30 +59,35 @@ def _install_v5_fixture(repository, candidate, reference):
 
 
 @pytest.fixture(params=[MarketId.CN, MarketId.US])
-def formal_v4(tmp_path, request):
+def formal_v4(tmp_path, request, frozen_seed_root):
     market, successor = request.param if isinstance(request.param, tuple) else (request.param, False)
     context, evaluation, products, replay = native_fixture(tmp_path, market)
     repository = context.repository
-    # Already inspected/frozen synthetic bytes; lifecycle tests own fresh creation.
-    # Every consumer gets independent registry, approval, inputs and account state.
-    seed = Path(__file__).parents[1] / 'fixtures/published' / f'{market.value}-{int(successor)}'
+    # Reuse the exact native package bytes across consumers. Each gets its own
+    # registry, inputs and account state. Runtime loading still authenticates each copy.
+    release_seed = frozen_seed_root / f'formal-{int(successor)}-{evaluation.candidate.content_identity.content_sha256}'
+    prepare_release = not release_seed.exists()
+    seed = (Path(__file__).parents[1] / 'fixtures/published' / f'{market.value}-{int(successor)}'
+            if prepare_release else release_seed)
     shutil.copytree(seed, repository.strategy_root, dirs_exist_ok=True)
-    registry = StrategyRegistry(repository.strategy_root)
     # Single-connection business flows use real SQLite without durability I/O.
     # Rebinding consumers back up this source into their own disk-backed runtime.
     root = PaperStore(Path(':memory:'))
     channel = FUTU_SIMULATE_CN_CHANNEL_ID if market is MarketId.CN else FUTU_US_SIM_CHANNEL_ID
     store = root.register_channel_account(ChannelAccountConfig('formal-channel', channel, 1234), capital=Decimal('1000000'))
     client = EquityRuntimeAdviceClient(repo_root=tmp_path, store=store, dataflows=context.data, data_dir=tmp_path / 'runtime-data')
-    version = _install_v5_fixture(repository, evaluation.candidate, 'S999-v1')
-    if successor:
-        second = _install_v5_fixture(repository, evaluation.candidate, 'S999-v2')
-        registry.approve_paper_trading(PaperTradingApproval('S999', 'v2', second.release_hash,
-            'DEV', 'synthetic isolated successor approval'))
-    with pytest.raises(Exception, match='not approved'):
-        client.load_release('S999', 'v1')
-    registry.approve_paper_trading(PaperTradingApproval('S999', 'v1', version.release_hash,
-        'DEV', 'synthetic isolated fixture approval'))
+    if prepare_release:
+        registry = StrategyRegistry(repository.strategy_root)
+        version = _install_v5_fixture(repository, evaluation.candidate, 'S999-v1')
+        if successor:
+            second = _install_v5_fixture(repository, evaluation.candidate, 'S999-v2')
+            registry.approve_paper_trading(PaperTradingApproval('S999', 'v2', second.release_hash,
+                'DEV', 'synthetic isolated successor approval'))
+        with pytest.raises(Exception, match='not approved'):
+            client.load_release('S999', 'v1')
+        registry.approve_paper_trading(PaperTradingApproval('S999', 'v1', version.release_hash,
+            'DEV', 'synthetic isolated fixture approval'))
+        shutil.copytree(repository.strategy_root, release_seed)
     release, candidate, _ = client.load_release('S999', 'v1')
     assert candidate.content_identity == evaluation.candidate.content_identity
     binding = client.validate_account_binding(strategy_id='S999', strategy_version='v1',

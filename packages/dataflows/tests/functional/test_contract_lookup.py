@@ -17,7 +17,9 @@ def test_new_request_does_not_decode_unrelated_preparations(tmp_path, monkeypatc
 
     flows = Dataflows(base_dir=tmp_path, space=DataSpace(Path('space')),
         providers=ProviderConfig(bindings={Dataset.SHIBOR_DAILY: ProviderBinding('fixture', 'v1', provider)}))
-    for index in range(12):
+    # Two unrelated preparations suffice: any attempt to decode either one
+    # fails below, regardless of how much history exists.
+    for index in range(2):
         day = (date(2026, 1, 1) + timedelta(days=index)).isoformat()
         result = flows.prepare((DataRequest(Dataset.SHIBOR_DAILY, None, day, day, None),), policy=PreparePolicy.REUSE)
         assert result.ready

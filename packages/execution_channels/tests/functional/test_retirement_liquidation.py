@@ -1,12 +1,9 @@
 """Retirement uses confirmed broker fills and the ordinary durable account ledger."""
 from dataclasses import replace
-from contextlib import closing
 from datetime import datetime, timedelta
 from decimal import Decimal
 import json
 from pathlib import Path
-import shutil
-import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -87,19 +84,14 @@ class RetirementBroker:
 
 
 @pytest.fixture(scope='module')
-def holding_seeds(frozen_seed_root):
-    """Checkpoint real account baselines once; cases never open these seeds."""
-    directory = frozen_seed_root / 'retirement-holdings'
-    directory.mkdir()
-    seeds = {}
-    yield directory, seeds
-    for path, original in seeds.values():
-        assert path.read_bytes() == original, 'retirement test changed its shared seed'
+def holding_seeds():
+    """Immutable SQLite bytes of real account baselines."""
+    return {}
 
 
-def _build_holding_seed(path, config, symbol, quantity, price, at, interval, *, legacy, v4, settled_only):
+def _build_holding_seed(config, symbol, quantity, price, at, interval, *, legacy, v4, settled_only):
     cn = config.market == 'CN'
-    root = PaperStore(path)
+    root = PaperStore(Path(':memory:'))
     try:
         store = root.register_channel_account(config, capital=Decimal('1000'))
         rules = None if legacy else EquityAccountRules(
@@ -130,8 +122,9 @@ def _build_holding_seed(path, config, symbol, quantity, price, at, interval, *, 
         store.set_paused(False)
         store.set_virtual_paused('strategy', False)
         assert store.account_invariant_violations() == []
+        return root._connection.serialize()
     finally:
-        root.close()  # Checkpoint WAL before any private copy is made.
+        root.close()
 
 
 @pytest.fixture
@@ -147,23 +140,20 @@ def make_holding(tmp_path, holding_seeds):
         interval = TimeInterval(at, at + timedelta(minutes=30))
         config = ChannelAccountConfig('retirement-' + market.lower(),
             FUTU_SIMULATE_CN_CHANNEL_ID if cn else FUTU_US_SIM_CHANNEL_ID, 77)
-        directory, seeds = holding_seeds
         key = (market, legacy, v4, settled_only)
-        if key not in seeds:
-            path = directory / f'holding-{len(seeds)}.db'
-            _build_holding_seed(path, config, symbol, quantity, price, at, interval,
-                                legacy=legacy, v4=v4, settled_only=settled_only)
-            seeds[key] = path, path.read_bytes()
+        if key not in holding_seeds:
+            holding_seeds[key] = _build_holding_seed(config, symbol, quantity, price, at, interval,
+                legacy=legacy, v4=v4, settled_only=settled_only)
+        seed = holding_seeds[key]
         database = tmp_path / f'{market}-{len(roots)}.db'
         if persistent:
-            shutil.copyfile(seeds[key][0], database)
+            database.write_bytes(seed)
             root = PaperStore(database)
         else:
             # Business transitions use the real SQL ledger. Persistence is
             # exercised explicitly by the restart and schema-migration cases.
             root = PaperStore(Path(':memory:'))
-            with closing(sqlite3.connect(seeds[key][0])) as source:
-                source.backup(root._connection)
+            root._connection.deserialize(seed)
         roots.append(root)
         store = root.scope(config.channel_account_id)
         broker = RetirementBroker(config, symbol, quantity, price, clock)

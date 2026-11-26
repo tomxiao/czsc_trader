@@ -25,9 +25,9 @@ INSPECTION_SEED_FILES = frozenset(f"tests/functional/test_candidate_{name}.py" f
 SEED_AFFINITY_GROUPS = (
     INSPECTION_SEED_FILES,
     frozenset(f"tests/functional/test_{name}.py" for name in (
-        "formal_v4_runtime", "v4_account_rebinding")),
+        "formal_v4_runtime", "v4_account_rebinding", "v4_completed_attempt_reuse", "execution_effect_web")),
     frozenset(f"tests/functional/test_{name}.py" for name in (
-        "v4_pte", "pte_observation_cutoff")),
+        "v4_pte", "pte_observation_cutoff", "decision_execution_effects")),
 )
 
 

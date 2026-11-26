@@ -162,8 +162,8 @@ def test_account_snapshot_and_strategy_workers_share_connection_safely(disk_part
     assert root.query_audit_events(event_type="SCHEDULER_OPERATION_FAILED") == []
 
 
-def test_scheduler_audit_failure_and_recovery_are_visible_under_owning_market(disk_partitions):
-    root, cn, us = disk_partitions
+def test_scheduler_audit_failure_and_recovery_are_visible_under_owning_market(partitions):
+    root, cn, us = partitions
     failing = True
 
     def fail_until_recovered(*_):

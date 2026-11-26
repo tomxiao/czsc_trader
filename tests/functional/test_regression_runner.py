@@ -122,8 +122,10 @@ def test_regression_results_must_match_collected_nodes(tmp_path, fault):
 @pytest.mark.parametrize('affinity', [
     tuple(f'tests/functional/test_candidate_{name}.py' for name in (
         'freeze', 'contract_admission', 'inspection_roundtrip', 'inspection_failure')),
-    ('tests/functional/test_formal_v4_runtime.py', 'tests/functional/test_v4_account_rebinding.py'),
-    ('tests/functional/test_v4_pte.py', 'tests/functional/test_pte_observation_cutoff.py'),
+    tuple(f'tests/functional/test_{name}.py' for name in (
+        'formal_v4_runtime', 'v4_account_rebinding', 'v4_completed_attempt_reuse', 'execution_effect_web')),
+    tuple(f'tests/functional/test_{name}.py' for name in (
+        'v4_pte', 'pte_observation_cutoff', 'decision_execution_effects')),
 ], ids=['inspection', 'formal-inputs', 'pte-inputs'])
 def test_INFRA_01_C02_seed_affinity_keeps_each_file_once(affinity):
     files = ['tests/test_a.py', 'tests/test_b.py', *affinity]
