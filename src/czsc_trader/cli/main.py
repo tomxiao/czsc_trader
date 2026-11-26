@@ -52,9 +52,6 @@ def _backtest_run(args: argparse.Namespace):
         strategy = StrategyRegistry(context.strategy_root).get_version(args.strategy, args.strategy_version)
     except (StrategyManagerError, ValueError, OSError) as exc:
         raise ValidationError("backtest_strategy_invalid", str(exc)) from exc
-    output_root = Path(args.outputs_root)
-    if not output_root.is_absolute():
-        output_root = context.root / output_root
     if strategy.strategy_payload.get("runtime", {}).get("kind") == "ACCOUNT_REPLAY":
         from .equity_backtest import EquityBacktestRequest, run_equity_backtest
 
@@ -66,7 +63,7 @@ def _backtest_run(args: argparse.Namespace):
             lot_size=args.lot_size, price_basis=ExecutionPriceBasis(args.price_basis),
         )
         files, metrics = run_equity_backtest(context, strategy, request)
-        return save_backtest_result(context, output_root, strategy.release_id, files, metrics)
+        return save_backtest_result(context, strategy.release_id, files, metrics)
     if any(value is not None for value in (args.input_binding, args.data_space, args.fee_rate)):
         raise ValidationError("backtest_request_invalid", "prepared equity inputs and model fee require a V5 account replay release")
     try:
@@ -74,7 +71,7 @@ def _backtest_run(args: argparse.Namespace):
                                   initial_cash=args.init_cash, lot_size=args.lot_size, price_basis=ExecutionPriceBasis(args.price_basis))
     except (TypeError, ValueError) as exc:
         raise ValidationError("backtest_request_invalid", str(exc)) from exc
-    return run_independent_backtest(context, strategy, request, output_root)
+    return run_independent_backtest(context, strategy, request)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -85,10 +82,12 @@ def build_parser() -> argparse.ArgumentParser:
     backtest_actions = backtest.add_subparsers(
         dest="action", required=True, parser_class=CommandParser
     )
-    backtest_run = backtest_actions.add_parser("run", help="backtest a frozen version and save reports")
+    backtest_run = backtest_actions.add_parser(
+        "run", help="backtest a frozen version and save reports under outputs/",
+        description="Save each backtest under outputs/ in the repository root.",
+    )
     backtest_run.add_argument("--strategy", required=True)
     backtest_run.add_argument("--strategy-version", required=True, help="registered frozen version, for example v1")
-    backtest_run.add_argument("--outputs-root", default="outputs", help="output root, relative to repository by default")
     backtest_run.add_argument("--symbol", required=True)
     backtest_run.add_argument("--asset", required=True, choices=("stock", "etf"))
     backtest_run.add_argument("--start", required=True, type=date.fromisoformat)

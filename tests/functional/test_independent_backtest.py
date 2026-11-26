@@ -72,8 +72,10 @@ def assert_v5_cli_backtest(context, request, package, monkeypatch, capsys):
     code = main(args)
     response = json.loads(capsys.readouterr().out)
     assert code == 0 and response["status"] == "PASS", response
+    output = root / response["result"]["output_dir"]
+    assert output.parent == root / "outputs"
     artifacts = {name: root / path for name, path in response["artifacts"].items()}
-    assert all(path.is_file() for path in artifacts.values())
+    assert all(path.parent == output and path.is_file() for path in artifacts.values())
     manifest = json.loads(artifacts["manifest.json"].read_bytes())
     assert manifest["release_hash"] == package.release.release_hash
     assert manifest["package_sha256"] == package.package_sha256
@@ -131,9 +133,16 @@ def test_cli_accounts_match_research_api_and_keep_historical_output_layout(
     historical.mkdir(parents=True)
     (historical / "keep.txt").write_text("preserve historical output", encoding="utf-8")
 
+    override = repository.root / "another-output"
+    assert main([*_arguments(selector), "--outputs-root", str(override)]) != 0
+    rejected = json.loads(capsys.readouterr().out)
+    assert rejected["error"]["code"] == "invalid_arguments"
+    assert not override.exists()
+
     assert main(_arguments(selector)) == 0
     result = json.loads(capsys.readouterr().out)
     output = repository.root / result["result"]["output_dir"]
+    assert output.parent == historical.parent
     assert output.name == f"{day}_10_{reference}"
     assert result["status"] == "PASS" and "experiment" not in result["result"]
     assert set(result["artifacts"]) == {path.name for path in output.iterdir()} == REPORT_FILES
@@ -171,7 +180,7 @@ def test_failed_output_write_preserves_existing_runs(minimal_repo, monkeypatch):
 
     monkeypatch.setattr(Path, "write_bytes", reject_report)
     with pytest.raises(OSError, match="disk failure"):
-        _save_reports(repository, output_root, "S900-v1", {"metrics.json": b"new", "report.md": b"report"})
+        _save_reports(repository, "S900-v1", {"metrics.json": b"new", "report.md": b"report"})
     assert list(output_root.iterdir()) == [historical]
     assert keep.read_bytes() == b"original"
 
@@ -212,9 +221,10 @@ def test_TDR_26_C02_repeated_output_allocates_new_directory_without_overwrite(mi
     repository = RepositoryContext.discover(minimal_repo)
     files = {'report.md': b'completed account', 'metrics.json': b'{"return":0.1}'}
     root = repository.root / 'outputs'
-    first = _save_reports(repository, root, 'S900-v1', files)
+    first = _save_reports(repository, 'S900-v1', files)
     before = {p.name: p.read_bytes() for p in first.iterdir()}
-    second = _save_reports(repository, root, 'S900-v1', files)
+    second = _save_reports(repository, 'S900-v1', files)
+    assert first.parent == second.parent == root
     assert first != second
     assert {p.name: p.read_bytes() for p in first.iterdir()} == before == files
     assert {p.name: p.read_bytes() for p in second.iterdir()} == files

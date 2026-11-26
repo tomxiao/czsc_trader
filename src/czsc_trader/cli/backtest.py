@@ -21,9 +21,10 @@ def _independent_data(repository: RepositoryContext) -> Dataflows:
                      providers=ProviderConfig(env_file=repository.root / ".env"))
 
 
-def _save_reports(repository: RepositoryContext, output_root: Path, reference: str,
-                  files: dict[str, bytes]) -> Path:
-    output_root = output_root.resolve()
+def _save_reports(repository: RepositoryContext, reference: str, files: dict[str, bytes]) -> Path:
+    output_root = repository.root / "outputs"
+    if output_root.resolve() != output_root:
+        raise ValueError("backtest outputs must use the repository outputs directory directly")
     output_root.mkdir(parents=True, exist_ok=True)
     day = date.today().strftime("%m%d")
     pattern = re.compile(rf"^{day}_([0-9]{{2,}})_")
@@ -48,7 +49,7 @@ def _save_reports(repository: RepositoryContext, output_root: Path, reference: s
 
 def run_independent_backtest(
     repository: RepositoryContext, strategy: StrategyVersion,
-    request: BacktestRequest, output_root: Path,
+    request: BacktestRequest,
 ) -> CommandResult:
     if type(strategy) is not StrategyVersion:
         raise TypeError("independent backtest requires a frozen StrategyVersion")
@@ -58,20 +59,20 @@ def run_independent_backtest(
         files = _backtest_report_files(evaluation, content_addressed_links=False)
     except (OSError, ValueError, StrategyManagerError) as exc:
         raise ExecutionError("backtest_output_failed", str(exc),
-                             context={"strategy": reference, "output_root": str(output_root)}) from exc
-    return save_backtest_result(repository, output_root, reference, files, evaluation.metrics)
+                             context={"strategy": reference, "output_root": str(repository.root / "outputs")}) from exc
+    return save_backtest_result(repository, reference, files, evaluation.metrics)
 
 
-def save_backtest_result(repository: RepositoryContext, output_root: Path, reference: str,
+def save_backtest_result(repository: RepositoryContext, reference: str,
                          files: dict[str, bytes], metrics: dict[str, object]) -> CommandResult:
     try:
-        destination = _save_reports(repository, output_root, reference, files)
+        destination = _save_reports(repository, reference, files)
     except (OSError, ValueError, StrategyManagerError) as exc:
         raise ExecutionError("backtest_output_failed", str(exc),
-                             context={"strategy": reference, "output_root": str(output_root)}) from exc
+                             context={"strategy": reference, "output_root": str(repository.root / "outputs")}) from exc
 
     def location(path: Path) -> str:
-        return path.relative_to(repository.root).as_posix() if path.is_relative_to(repository.root) else str(path)
+        return path.relative_to(repository.root).as_posix()
 
     return CommandResult("PASS", "backtest.run",
                          {"strategy": reference, "output_dir": location(destination), "metrics": metrics},

@@ -49,7 +49,8 @@ def test_TDR_04_C01_installed_cli_exposes_supported_command_surface():
                             capture_output=True, text=True, encoding='utf-8')
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stderr == ''
-    assert '--strategy-version' in result.stdout and '--outputs-root' in result.stdout
+    assert '--strategy-version' in result.stdout and 'outputs/' in result.stdout
+    assert '--outputs-root' not in result.stdout
     assert '--candidate-id' not in result.stdout and '--repo-root' not in result.stdout
     import czsc_trader.application as api
     assert set(api.__all__) == PUBLIC_API
