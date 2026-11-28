@@ -12,6 +12,7 @@ from execution_channels.futu.lifecycle import AccountHealth
 from execution_channels.futu.audit import AuditCategory, AuditOutcome, AuditSeverity, EVENT_CATALOG
 from execution_channels.futu.channel import FUTU_SIMULATE_CN_CHANNEL_ID, STRATEGY_ACCOUNT_TYPE, channel_profile
 from execution_channels.futu.channel_accounts import DEFAULT_CHANNEL_ACCOUNT
+from execution_channels.futu.futu_execution import CashReconciliationView
 from execution_channels.futu.trading_window import SHANGHAI
 
 
@@ -421,7 +422,6 @@ class PteWebApi:
         accounts = snapshot["accounts"]
         return {**snapshot, "scope": {"channel_account_id": channel_account_id, "channel_id": channel_id},
                 "market": profile.market, "currency": profile.currency, "environment": status.get("environment"),
-                "cash_reconciliation_status": status.get("cash_reconciliation_status"),
                 "broker_cash": (status.get("account") or {}).get("cash"),
                 "accounts": [row["account_id"] for row in accounts], "strategy_accounts": accounts}
 
@@ -493,18 +493,18 @@ class PteWebApi:
             number(row["total_assets"]) for row in channel_accounts
         )
         broker_account = status.get("account") or {}
-        broker_cash = broker_account.get("cash")
         broker_total_assets = broker_account.get("total_assets")
-        cash_difference = (
-            number(broker_cash) - logical_cash if broker_cash is not None else None
-        )
+        cash_reconciliation: CashReconciliationView = status.get("cash_reconciliation") or {
+            "state": "UNAVAILABLE", "reason": None, "difference": None,
+            "checked_at": None, "last_ok_at": None,
+        }
+        difference = cash_reconciliation["difference"]
+        cash_difference = None if difference is None else number(difference)
         asset_difference = (
             number(broker_total_assets) - logical_total_assets
             if broker_total_assets is not None else None
         )
         alerts = list(status.get("alerts", []))
-        if cash_difference is not None and abs(cash_difference) > number("0.01"):
-            alerts.append("CHANNEL_CASH_MISMATCH")
         return {
             "scope": {"channel": channel, "account_type": "broker_simulation"},
             "as_of": _now(),
@@ -517,6 +517,8 @@ class PteWebApi:
             "unallocated_capital": unallocated,
             "logical_cash": logical_cash,
             "logical_total_assets": logical_total_assets,
+            "cash_reconciliation": {**cash_reconciliation, "difference": cash_difference},
+            "cash_reconciliation_status": cash_reconciliation["state"],
             "cash_difference": cash_difference,
             "asset_difference": asset_difference,
             "last_reconcile_at": status.get("last_reconcile_at") or store.get_setting("last_reconcile_at"),

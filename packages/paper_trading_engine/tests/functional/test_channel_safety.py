@@ -35,12 +35,19 @@ def test_unattributed_futu_cash_blocks_reconciliation_and_submission(memory_stor
     broker.value = BrokerSnapshot(
         BrokerAccount("SIMULATE", "CN", 999_900, 999_900, 0), (), (),
     )
-    execution = ChannelExecution(store, broker)
+    execution = ChannelExecution(store, broker, now=lambda: datetime.fromisoformat("2026-09-01T09:31:00+08:00"))
     with pytest.raises(ChannelReconciliationError, match="UNATTRIBUTED"):
         execution.refresh_orders()
     assert store.get_setting("futu_cash_reconciliation_status") == "UNATTRIBUTED"
     assert store.get_setting("channel_reconciliation_status") == "BLOCKED"
-    assert "FUTU_CASH_RECONCILIATION_UNATTRIBUTED" in execution.status()["alerts"]
+    state = execution.status()
+    assert "FUTU_CASH_RECONCILIATION_UNATTRIBUTED" in state["alerts"]
+    cash = state["cash_reconciliation"]
+    assert cash["state"] == "MISMATCH"
+    assert cash["reason"] == "UNATTRIBUTED"
+    assert cash["difference"] == -100
+    assert cash["checked_at"] > cash["last_ok_at"]
+    assert execution.refresh_account()["cash_reconciliation"] == cash
 
     store.set_setting("channel_reconciliation_status", "OK")
     with pytest.raises(ChannelReconciliationError, match="UNATTRIBUTED"):

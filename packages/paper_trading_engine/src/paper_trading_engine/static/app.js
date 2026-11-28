@@ -85,7 +85,7 @@ function closedWinLossRatio(metrics){
 }
 const shortHash = value => value?String(value).slice(0,10):'—';
 export const actionLabel = value => ({BUY:'买入',SELL:'卖出',ROTATE:'日内轮换',WAIT:'等待',HOLD:'持有'}[value]||value||'等待');
-export const statusLabel = value => ({READY:'就绪',PAUSED:'已暂停',RETIRED:'已退出',EXECUTING:'执行中',COMPLETED:'已完成',CANCELLED:'已取消',INCOMPLETE:'未完成',RUNNING:'运行中',OK:'正常',CONNECTED:'已连接',DEGRADED:'降级',PAPER_READY:'获准模拟交易',LIVE_READY:'获准实盘交易',BLOCKED:'阻塞',UNAVAILABLE:'不可用',ACCOUNT_CHART_UNAVAILABLE:'前瞻观察图不可用',CHANNEL_UNAVAILABLE:'Futu不可用',CHANNEL_CASH_MISMATCH:'PTE账务现金与Futu现金不一致',CHANNEL_RECONCILIATION_BLOCKED:'渠道对账阻塞',FUTU_CASH_RECONCILIATION_UNATTRIBUTED:'Futu现金差异来源不明',FUTU_CASH_RECONCILIATION_OUT_OF_RANGE:'Futu费用差异超出允许范围',FUTU_CASH_RECONCILIATION_AMBIGUOUS:'Futu现金差异无法安全归属',VIRTUAL_ACCOUNT_BLOCKED:'虚拟账户阻塞',ORDER_SUBMISSION_UNRESOLVED:'存在下单结果待确认',DATA_PUBLICATION_FAILED:'发布数据失败',DATA_PUBLICATION_OVERDUE:'数据发布超期',PUBLICATION_CALENDAR_UNAVAILABLE:'发布所需交易日历不可用',DECISION_GENERATION_OVERDUE:'决策生成超期',SCHEDULER_STALLED:'调度器停滞',SCHEDULER_OPERATION_FAILED:'调度任务失败',SKIPPED_DEPENDENCY:'依赖条件未触发',WAITING_DEPENDENCY:'等待前序成交及计划时点',PENDING_SUBMIT:'待提交',SUBMITTING:'提交中',SUBMISSION_UNCERTAIN:'提交结果待确认',SUBMISSION_FAILED:'提交失败',SUPERSEDED:'已被新决策替代',REJECTED:'已拒绝',EXPIRED:'已过期',TIMEOUT:'结果未知',SUBMITTED:'已提交',FILLED_PART:'部分成交',FILLED_ALL:'全部成交',CANCELLING_ALL:'撤单中',SUBMIT_FAILED:'提交失败',CANCELLED_PART:'部分成交后撤单',CANCELLED_ALL:'已撤销',FAILED:'失败',DISABLED:'已失效',DELETED:'已删除',FILL_CANCELLED:'成交已撤销',PENDING:'待执行'}[value]||value||'—');
+export const statusLabel = value => ({READY:'就绪',PAUSED:'已暂停',RETIRED:'已退出',EXECUTING:'执行中',COMPLETED:'已完成',CANCELLED:'已取消',INCOMPLETE:'未完成',RUNNING:'运行中',OK:'正常',CONNECTED:'已连接',DEGRADED:'降级',PAPER_READY:'获准模拟交易',LIVE_READY:'获准实盘交易',BLOCKED:'阻塞',UNAVAILABLE:'不可用',ACCOUNT_CHART_UNAVAILABLE:'前瞻观察图不可用',CHANNEL_UNAVAILABLE:'Futu不可用',CHANNEL_RECONCILIATION_BLOCKED:'渠道对账阻塞',FUTU_CASH_RECONCILIATION_UNATTRIBUTED:'Futu现金差异来源不明',FUTU_CASH_RECONCILIATION_OUT_OF_RANGE:'Futu费用差异超出允许范围',FUTU_CASH_RECONCILIATION_AMBIGUOUS:'Futu现金差异无法安全归属',VIRTUAL_ACCOUNT_BLOCKED:'虚拟账户阻塞',ORDER_SUBMISSION_UNRESOLVED:'存在下单结果待确认',DATA_PUBLICATION_FAILED:'发布数据失败',DATA_PUBLICATION_OVERDUE:'数据发布超期',PUBLICATION_CALENDAR_UNAVAILABLE:'发布所需交易日历不可用',DECISION_GENERATION_OVERDUE:'决策生成超期',SCHEDULER_STALLED:'调度器停滞',SCHEDULER_OPERATION_FAILED:'调度任务失败',SKIPPED_DEPENDENCY:'依赖条件未触发',WAITING_DEPENDENCY:'等待前序成交及计划时点',PENDING_SUBMIT:'待提交',SUBMITTING:'提交中',SUBMISSION_UNCERTAIN:'提交结果待确认',SUBMISSION_FAILED:'提交失败',SUPERSEDED:'已被新决策替代',REJECTED:'已拒绝',EXPIRED:'已过期',TIMEOUT:'结果未知',SUBMITTED:'已提交',FILLED_PART:'部分成交',FILLED_ALL:'全部成交',CANCELLING_ALL:'撤单中',SUBMIT_FAILED:'提交失败',CANCELLED_PART:'部分成交后撤单',CANCELLED_ALL:'已撤销',FAILED:'失败',DISABLED:'已失效',DELETED:'已删除',FILL_CANCELLED:'成交已撤销',PENDING:'待执行'}[value]||value||'—');
 export function accountOperatingStatus(account){
   const runLabel={RUNNING:'运行中',PAUSED:'已暂停',RETIRED:'已退出'}[account.run_state]||'运行状态异常';
   if(!['OK','BLOCKED'].includes(account.health))return `${runLabel} · 健康状态异常`;
@@ -491,17 +491,21 @@ function bindAccountEvents(accountId,runState){
 export function channelMarkup(s){
   const id=s.scope?.channel_account_id||'futu-cn-default',currency=s.currency||'CNY';
   const cash=value=>value==null?'—':`${money(value)} ${currency}`;
-  const cashAvailable=s.cash_difference!=null, cashOk=cashAvailable&&Math.abs(Number(s.cash_difference))<=.01;
-  const cashState=cashAvailable?(cashOk?'资金对账正常':'资金对账异常'):'资金数据不可用';
+  const check=s.cash_reconciliation;
+  const cashState={PENDING:'资金待对账',OK:'资金对账正常',MISMATCH:'资金对账异常',UNAVAILABLE:'资金数据不可用'}[check?.state];
+  const cashNote=check?.state==='PENDING'?[
+    {ORDERS_IN_FLIGHT:'委托处理中',CASH_RESERVED:'账务资金已预留',AWAITING_CASH_CHECK:'等待现金核对'}[check.reason],
+    check.last_ok_at&&`上次核对通过 ${formatBeijingTime(check.last_ok_at)}`,
+  ].filter(Boolean).join(' · '):'';
   const assetState=s.asset_difference==null?'估值数据不可用':Math.abs(Number(s.asset_difference))<=.01?'估值一致':'估值口径不同';
   const accounts=s.strategy_accounts||s.accounts||[];
   const orders=s.orders||[];
   const rows=orders.map((order,index)=>`<tr><td>${esc(formatBeijingTime(order.created_at))}</td><td>${esc(order.channel_order_id)}</td><td>${esc(channelOrderAccountLabel(order))}</td><td>${esc(order.decision_id)}</td><td>${esc(sideLabel(order.side))}</td><td>${formatQuantity(order.quantity)}</td><td>${esc(orderPriceLabel(order)==='市价'?'市价':formatPrice(orderPriceLabel(order)))}</td><td>${esc(statusLabel(order.status))}</td><td>${['SUBMITTED','FILLED_PART'].includes(order.status)&&order.account_id?`<button type="button" class="button secondary" data-cancel-order="${index}">申请撤单</button>`:'—'}</td></tr>`).join('');
   return `<section class="workspace" data-channel-section="${esc(id)}">
-    <section class="panel hero"><div><div class="eyebrow">Futu 模拟渠道 · ${esc(id)} · ${currency}</div><h1>${marketName(s.market)}模拟盘</h1><div class="subtle">${s.paused?'已暂停':'运行中'} · 对账 ${esc(statusLabel(s.reconciliation_status))} · 最近对账 ${esc(formatBeijingTime(s.last_reconcile_at))}</div></div><div class="account-actions"><button class="button secondary" data-reconciliation type="button" aria-haspopup="dialog">对账详情</button><button type="button" class="switch ${s.paused?'paused':''}" data-channel-switch role="switch" aria-checked="${!s.paused}">${s.paused?'恢复渠道':'暂停渠道'}</button></div></section>
+    <section class="panel hero"><div><div class="eyebrow">Futu 模拟渠道 · ${esc(id)} · ${currency}</div><h1>${marketName(s.market)}模拟盘</h1><div class="subtle">${s.paused?'已暂停':'运行中'} · 渠道校验 ${esc(statusLabel(s.reconciliation_status))} · 券商快照刷新 ${esc(formatBeijingTime(s.last_reconcile_at))}</div></div><div class="account-actions"><button class="button secondary" data-reconciliation type="button" aria-haspopup="dialog">对账详情</button><button type="button" class="switch ${s.paused?'paused':''}" data-channel-switch role="switch" aria-checked="${!s.paused}">${s.paused?'恢复渠道':'暂停渠道'}</button></div></section>
     ${alerts((s.alerts||[]).map(code=>({message:statusLabel(code)})))}
     <div class="grid channel-core-metrics">${metric('券商总资产',cash(s.account?.total_assets))}${metric('券商现金',cash(s.broker_cash??s.account?.cash))}${metric('PTE 账务现金',cash(s.logical_cash))}${metric('现金差额',cash(s.cash_difference))}</div>
-    <div class="panel reconciliation-summary"><strong>${cashState}</strong><span class="subtle"> · ${assetState}</span></div>
+    <div class="panel reconciliation-summary"><strong>${esc(cashState||'资金数据不可用')}</strong><span class="subtle"> · ${esc([cashNote,assetState].filter(Boolean).join(' · '))}</span></div>
     <section class="panel section"><div class="section-head"><h2>策略账户</h2><span class="subtle">${accounts.length} 个账户</span></div>${rowsTable([['虚拟账户',r=>r.name],['账户 ID',r=>r.account_id],['策略版本',r=>r.release_id],['标的',r=>r.symbol],['分配额度',r=>cash(r.initial_cash)],['可用现金',r=>cash(r.cash)],['冻结资金',r=>cash(r.frozen_cash)],['持仓',r=>formatQuantity(r.quantity)],['状态',accountOperatingStatus]],accounts)}</section>
     <section class="panel section"><div class="section-head"><h2>渠道持仓</h2></div>${rowsTable([['标的',r=>r.symbol],['持仓',r=>formatQuantity(r.quantity)],['可卖',r=>formatQuantity(r.sellable_quantity)]],s.positions)}</section>
     <section class="panel section"><div class="section-head"><h2>订单</h2></div>${rows?'<div class="table-wrap"><table><thead><tr><th>时间</th><th>订单 ID</th><th>账户</th><th>决策 ID</th><th>方向</th><th>数量</th><th>委托价</th><th>状态</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div>':'<div class="empty">暂无记录</div>'}</section>
@@ -523,7 +527,9 @@ function renderChannel(s){
       catch(error){toast(error.message);}
     };
     section.querySelector('[data-reconciliation]').onclick=event=>openDetail('对账详情',detailFacts([
-      ['渠道账户',id],['币种',currency],['最近对账',formatBeijingTime(snapshot.last_reconcile_at)],
+      ['渠道账户',id],['币种',currency],['券商快照刷新',formatBeijingTime(snapshot.last_reconcile_at)],
+      ['本次现金核对',formatBeijingTime(snapshot.cash_reconciliation?.checked_at)],
+      ['上次现金核对通过',formatBeijingTime(snapshot.cash_reconciliation?.last_ok_at)],
       ['券商总资产',money(snapshot.account?.total_assets)],['券商持仓市值',money(snapshot.account?.market_value)],
       ['PTE 日终总资产',money(snapshot.logical_total_assets)],['估值差额',money(snapshot.asset_difference)],
       ['已分配额度',money(snapshot.strategy_allocated_capital)],['未分配额度',money(snapshot.unallocated_capital)],

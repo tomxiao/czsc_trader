@@ -7,6 +7,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from execution_channels.futu.channel_accounts import DEFAULT_CHANNEL_ACCOUNT
 from paper_trading_engine.web import create_server
 from paper_trading_engine.web_api import PteWebApi
 
@@ -263,6 +264,10 @@ def test_channel_capital_uses_static_principal_allocations(memory_store):
         },
         "orders": [],
         "actual_quantity": 60_500,
+        "cash_reconciliation": {
+            "state": "PENDING", "reason": "ORDERS_IN_FLIGHT", "difference": None,
+            "checked_at": None, "last_ok_at": "2026-09-01T01:30:00+00:00",
+        },
     }
     api = PteWebApi(
         SimpleNamespace(
@@ -281,10 +286,24 @@ def test_channel_capital_uses_static_principal_allocations(memory_store):
         snapshot["capital_pool"]
     )
     assert snapshot["logical_cash"] == pytest.approx(900_064.5572)
-    assert snapshot["cash_difference"] == pytest.approx(-3.8962)
-    assert "CHANNEL_CASH_MISMATCH" in snapshot["alerts"]
+    assert snapshot["cash_difference"] is None
+    assert snapshot["cash_reconciliation_status"] == "PENDING"
+    assert snapshot["cash_reconciliation"] == status["cash_reconciliation"]
+    assert snapshot["alerts"] == []
+    assert all(row.get("channel_account_id") != DEFAULT_CHANNEL_ACCOUNT
+               for row in api.system_status("CN")["alerts"])
     assert {row["symbol"] for row in snapshot["accounts"]} == {"588080.SH"}
     assert {row["asset_type"] for row in snapshot["accounts"]} == {"etf"}
+
+    status["alerts"] = ["FUTU_CASH_RECONCILIATION_UNATTRIBUTED"]
+    status["cash_reconciliation"].update(state="MISMATCH", reason="UNATTRIBUTED", difference=-4)
+    snapshot = api.channel_snapshot("futu_simulate_cn")
+    assert snapshot["cash_difference"] == -4
+    assert snapshot["cash_reconciliation_status"] == "MISMATCH"
+    assert snapshot["alerts"] == status["alerts"]
+    cash_alerts = [row["code"] for row in api.system_status("CN")["alerts"]
+                   if row.get("channel_account_id") == DEFAULT_CHANNEL_ACCOUNT]
+    assert cash_alerts == status["alerts"]
     assert {row["health"] for row in snapshot["accounts"]} == {"OK"}
     store.close()
 

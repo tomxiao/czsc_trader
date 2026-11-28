@@ -1,7 +1,7 @@
 """US broker facts traverse the same durable execution core as CN/inspection."""
 from dataclasses import asdict, replace
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from threading import Event, get_ident
 
@@ -360,6 +360,42 @@ def test_EC19_C04_terminal_partial_releases_only_unfilled_reservation(live_us):
     assert len(store.account_fills('strategy')) == 1
     assert Decimal(store.account_fills('strategy')[0]['fee']) == Decimal('.0496')
     assert store.account_intent(intent['intent_id'])['attention_required']
+
+
+@pytest.mark.parametrize(('quantity', 'terminal'), [(2, 'FILLED_ALL'), (1, 'CANCELLED_PART'), (0, 'CANCELLED_ALL')])
+def test_us_cash_waits_for_order_settlement(live_us, quantity, terminal):
+    _, store, broker, engine, _ = live_us
+    last_ok_at = engine.status()['cash_reconciliation']['last_ok_at']
+    assert last_ok_at == START.astimezone(timezone.utc).isoformat()
+    assert engine.status()['cash_reconciliation']['reason'] == 'CASH_RESERVED'
+    engine.submit_pending(reconcile=False)
+
+    def assert_pending():
+        state = engine.refresh_orders()
+        assert state['cash_reconciliation'] == {
+            'state': 'PENDING', 'reason': 'ORDERS_IN_FLIGHT', 'difference': None,
+            'checked_at': None, 'last_ok_at': last_ok_at,
+        }
+        assert state['alerts'] == []
+        assert store.get_setting('futu_cash_reconciliation_status') == 'OK'
+
+    # US cash is net of the working buy even when the broker's frozen field is zero.
+    broker.cash -= Decimal('200')
+    assert_pending()
+    if quantity:
+        broker.fill(1, '99', status='FILLED_PART')
+        broker.cash -= Decimal('100')
+        assert_pending()
+
+    broker.fill(quantity, '99' if quantity else '0', status=terminal)
+    engine.now = lambda: datetime.fromisoformat(FILL_TIME)
+    state = engine.refresh_orders()
+    cash = state['cash_reconciliation']
+    assert cash['state'] == 'OK'
+    assert cash['difference'] == 0
+    assert cash['checked_at'] == cash['last_ok_at'] != last_ok_at
+    assert state['alerts'] == []
+    assert engine.refresh_account()['cash_reconciliation']['state'] == 'PENDING'
 
 
 def test_EC19_C05_incremental_fees_sum_to_rounded_cumulative_fee(live_us):

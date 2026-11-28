@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 import json
 import math
 import secrets
+from typing import Literal, TypedDict
 
 from .audit import AuditRecorder
 from .retirement_execution import RetirementExecution
 from .broker import (
+    ACTIVE_ORDER_STATUSES,
     BrokerOrderRejectedError,
+    BrokerSnapshot,
     IntentTerminationReason,
     KNOWN_ORDER_STATUSES,
     OrderIntent,
@@ -21,7 +24,13 @@ from .broker import (
     TERMINAL_INTENT_STATUSES,
     TERMINAL_ORDER_STATUSES,
 )
-from .channel import FUTU_SIMULATE_CN_CHANNEL_ID, ChannelAccountConfig, channel_profile, require_futu_simulate_cn_broker
+from .channel import (
+    FUTU_SIMULATE_CN_CHANNEL_ID,
+    STRATEGY_ACCOUNT_TYPE,
+    ChannelAccountConfig,
+    channel_profile,
+    require_futu_simulate_cn_broker,
+)
 from .scoped_broker import ScopedBroker
 from .order_reports import apply_order_report
 from zoneinfo import ZoneInfo
@@ -32,6 +41,23 @@ from .trading_window import is_submission_window
 FUTU_CN_MAX_VARIABLE_FEE_RATE = Decimal("0.005")
 FUTU_CN_MAX_FIXED_FEE_PER_ORDER = Decimal("20")
 FUTU_CN_FEE_ROUNDING_TOLERANCE = Decimal("1")
+CASH_RECONCILIATION_FAILURES = {"UNATTRIBUTED", "OUT_OF_RANGE", "AMBIGUOUS"}
+
+
+class CashReconciliationView(TypedDict):
+    state: Literal["PENDING", "OK", "MISMATCH", "UNAVAILABLE"]
+    reason: str | None
+    difference: Decimal | None
+    checked_at: str | None
+    last_ok_at: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _CashComparison:
+    snapshot: BrokerSnapshot
+    status: str | None
+    difference: Decimal
+    checked_at: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +128,7 @@ class ChannelExecution(RetirementExecution):
         self.audit = audit or AuditRecorder(store)
         self._snapshot = None
         self._orders = ()
+        self._cash_comparison: _CashComparison | None = None
         self._draining = False
 
     def _require_broker(self):
@@ -199,7 +226,8 @@ class ChannelExecution(RetirementExecution):
         pool = self.store.capital_pool_balance()
         if pool.registered_capital <= 0 or pool.unallocated_cash < Decimal("-0.01"):
             raise ChannelReconciliationError("虚拟账户分配资金超过PTE登记的Futu资金池")
-        self._snapshot = snapshot
+        # A fresh observation needs a fresh cash check even if its values repeat.
+        self._snapshot = replace(snapshot)
         self.store.mark_reconciled()
         return self.status()
 
@@ -545,26 +573,38 @@ class ChannelExecution(RetirementExecution):
                 raise ChannelReconciliationError("channel cash adjustment already exists for the open checkpoint")
             self._save_cash_checkpoint(latest_rowid, broker_cash, observed_at)
 
+    def _cash_wait_reason(self, accounts, active_order: bool) -> str | None:
+        if active_order or self.store.unresolved_account_intents():
+            return "ORDERS_IN_FLIGHT"
+        if any(Decimal(row["frozen_cash"]) != 0 for row in accounts if row.get("run_state") != "RETIRED"):
+            return "CASH_RESERVED"
+        return None
+
     def _reconcile_cash(self) -> None:
         """Reconcile channel cash after the order and position checks."""
-        if self._snapshot is None:
-            return
         snapshot = self._snapshot
+        if snapshot is None:
+            return
         accounts = [row for row in self.store.virtual_accounts() if row.get("run_state") != "RETIRED"]
-        if self.store.unresolved_account_intents() or any(
-            Decimal(row["frozen_cash"]) != 0 for row in accounts
-        ):
+        if self._cash_wait_reason(accounts, any(order.status in ACTIVE_ORDER_STATUSES for order in self._orders)):
             return
         logical_cash = self._channel_book_cash(accounts)
         broker_cash = Decimal(str(snapshot.account.cash)).quantize(Decimal("0.0001"))
         difference = (broker_cash - logical_cash).quantize(Decimal("0.0001"))
+        observed_at = self.now().astimezone(timezone.utc)
+        self._settle_cash_difference(snapshot, accounts, broker_cash, difference, observed_at)
+        status = self.store.get_setting("futu_cash_reconciliation_status")
+        # A successful adjustment posts the entire difference to the channel ledger.
+        if status == "OK" and abs(difference) > Decimal("0.01"):
+            difference = Decimal("0.0000")
+        self._cash_comparison = _CashComparison(snapshot, status, difference, observed_at.isoformat())
 
+    def _settle_cash_difference(self, snapshot, accounts, broker_cash, difference, observed_at):
         raw_checkpoint = self.store.get_setting("futu_cash_reconciliation_checkpoint")
         checkpoint = json.loads(raw_checkpoint) if raw_checkpoint else {}
         fill_rowid = int(checkpoint.get("fill_rowid", 0))
         fills = self.store.account_fills_after_rowid(fill_rowid)
         latest_rowid = fills[-1]["fill_rowid"] if fills else fill_rowid
-        observed_at = self.now().astimezone(timezone.utc)
         if abs(difference) <= Decimal("0.01"):
             self._save_cash_checkpoint(latest_rowid, broker_cash, observed_at)
             return
@@ -664,7 +704,7 @@ class ChannelExecution(RetirementExecution):
 
     def _require_cash_reconciliation(self) -> None:
         status = self.store.get_setting("futu_cash_reconciliation_status")
-        if status in {"UNATTRIBUTED", "OUT_OF_RANGE", "AMBIGUOUS"}:
+        if status in CASH_RECONCILIATION_FAILURES:
             message = f"Futu现金对账未闭合: {status}"
             self._block_reconciliation(
                 "cash_reconciliation_failed",
@@ -1151,19 +1191,46 @@ class ChannelExecution(RetirementExecution):
         self.submit_pending(reconcile=False)
         return self.status()
 
+    def _cash_reconciliation_view(self, status: str | None, accounts, orders) -> CashReconciliationView:
+        checkpoint = self.store.get_setting("futu_cash_reconciliation_checkpoint")
+        last_ok_at = json.loads(checkpoint).get("reconciled_at") if checkpoint else None
+        comparison = self._cash_comparison
+        view: CashReconciliationView = {
+            "state": "UNAVAILABLE", "reason": None, "difference": None,
+            "checked_at": None, "last_ok_at": last_ok_at,
+        }
+        if status in CASH_RECONCILIATION_FAILURES:
+            view.update(state="MISMATCH", reason=status)
+            if comparison is not None and comparison.status == status:
+                view.update(difference=comparison.difference, checked_at=comparison.checked_at)
+        elif self._snapshot is not None:
+            active = any(row["status"] in ACTIVE_ORDER_STATUSES for row in orders)
+            reason = self._cash_wait_reason(accounts, active)
+            if reason:
+                view.update(state="PENDING", reason=reason)
+            elif comparison is None or comparison.status != "OK" or comparison.snapshot is not self._snapshot:
+                view.update(state="PENDING", reason="AWAITING_CASH_CHECK")
+            else:
+                view.update(state="OK", difference=comparison.difference, checked_at=comparison.checked_at)
+        return view
+
     def status(self):
         account = None if self._snapshot is None else asdict(self._snapshot.account)
         positions = [] if self._snapshot is None else [asdict(row) for row in self._snapshot.positions]
         reconciliation = self.store.get_setting("channel_reconciliation_status")
-        symbols = sorted({row["symbol"] for row in self.store.strategy_virtual_accounts()})
+        accounts = self.store.virtual_accounts()
+        symbols = sorted({row["symbol"] for row in accounts
+                          if row.get("account_type", STRATEGY_ACCOUNT_TYPE) == STRATEGY_ACCOUNT_TYPE})
         actual_by_symbol = {
             symbol: sum(row["quantity"] for row in positions if row["symbol"] == symbol)
             for symbol in symbols
         }
         cash_reconciliation = self.store.get_setting("futu_cash_reconciliation_status")
+        orders = self.store.account_orders()
+        cash_view = self._cash_reconciliation_view(cash_reconciliation, accounts, orders)
         alerts = ["CHANNEL_RECONCILIATION_BLOCKED"] if reconciliation == "BLOCKED" else []
-        if cash_reconciliation in {"UNATTRIBUTED", "OUT_OF_RANGE", "AMBIGUOUS"}:
-            alerts.append(f"FUTU_CASH_RECONCILIATION_{cash_reconciliation}")
+        if cash_view["state"] == "MISMATCH":
+            alerts.append(f"FUTU_CASH_RECONCILIATION_{cash_view['reason']}")
         return {
             "environment": None if account is None else account["environment"],
             "market": self.profile.market,
@@ -1175,10 +1242,11 @@ class ChannelExecution(RetirementExecution):
             "account": account, "positions": positions,
             "actual_quantity": sum(actual_by_symbol.values()),
             "actual_quantity_by_symbol": actual_by_symbol,
-            "orders": self.store.account_orders(),
+            "orders": orders,
             "paused": self.store.is_paused(),
             "reconciliation_status": reconciliation,
             "cash_reconciliation_status": cash_reconciliation,
+            "cash_reconciliation": cash_view,
             "last_reconcile_at": self.store.get_setting("last_reconcile_at"),
             "alerts": alerts,
             "scheduler_failures": self.store.operation_failures(),
